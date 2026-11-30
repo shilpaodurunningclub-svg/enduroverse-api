@@ -44,6 +44,11 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_orders (
       order_id TEXT PRIMARY KEY, bib TEXT, phone TEXT, amount INT, status TEXT DEFAULT 'created',
       payment_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), paid_at TIMESTAMPTZ)`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_coupons (
+      code TEXT PRIMARY KEY, max_uses INT DEFAULT 1, used_count INT DEFAULT 0, expires_at TIMESTAMPTZ,
+      note TEXT, active BOOLEAN DEFAULT true, created_at TIMESTAMPTZ DEFAULT now())`);
+    await pool.query(`ALTER TABLE photo_coupons ADD COLUMN IF NOT EXISTS bib TEXT`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_coupon_uses (code TEXT, bib TEXT, used_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (code, bib))`);
   })().catch(e => console.error("photos schema error:", e));
 
   // ---------- helpers ----------
@@ -397,6 +402,207 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       pool.query(`SELECT count(*) FILTER (WHERE status='paid')::int AS paid, count(*) FILTER (WHERE status<>'paid')::int AS pending, coalesce(sum(amount) FILTER (WHERE status='paid'),0)::int AS paise FROM photo_orders`),
       pool.query(`SELECT bib, phone, status, created_at, paid_at FROM photo_orders ORDER BY created_at DESC LIMIT 50`)]);
     res.json({ success: true, photos: p.rows[0], included_bibs: t.rows[0].n, orders: o.rows[0], recent_orders: pb.rows });
+  });
+
+  // ================= coupons =================
+  const normCode = v => String(v || "").toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 30);
+
+  // Athlete (unlocked with BIB + mobile) redeems a coupon -> free HD access, no payment
+  app.post("/api/photos/coupon", async (req, res) => {
+    try {
+      await ready;
+      if (limited("cpn|" + req.ip, 15, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
+      const tok = readToken((req.body || {}).token);
+      if (!tok) return res.status(401).json({ success: false, error: "Please unlock with your BIB number first." });
+      const code = normCode((req.body || {}).code);
+      if (!code) return res.status(400).json({ success: false, error: "Enter your coupon code." });
+      const c = await pool.query(`SELECT * FROM photo_coupons WHERE code = $1`, [code]);
+      const cp = c.rows[0];
+      if (!cp || !cp.active || (cp.expires_at && new Date(cp.expires_at) < new Date())) return res.status(404).json({ success: false, error: "This coupon code is not valid." });
+      if (cp.bib && cp.bib !== tok.bib) return res.status(403).json({ success: false, error: "This coupon belongs to a different BIB number." });
+      const again = await pool.query(`SELECT 1 FROM photo_coupon_uses WHERE code = $1 AND bib = $2`, [code, tok.bib]);
+      if (!again.rowCount) {
+        const up = await pool.query(`UPDATE photo_coupons SET used_count = used_count + 1 WHERE code = $1 AND used_count < max_uses RETURNING used_count`, [code]);
+        if (!up.rowCount) return res.status(410).json({ success: false, error: "This coupon has already been used up." });
+        await pool.query(`INSERT INTO photo_coupon_uses (code, bib) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [code, tok.bib]);
+      }
+      await pool.query(`INSERT INTO photo_paid_bibs (bib, source) VALUES ($1,$2) ON CONFLICT (bib) DO NOTHING`, [tok.bib, "coupon:" + code]);
+      res.json({ success: true, token: signToken({ bib: tok.bib, lvl: "paid" }), level: "paid" });
+    } catch (e) { console.error("coupon error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
+  });
+
+  app.post("/api/photos/admin/coupons", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    const b = req.body || {};
+    const count = Math.min(Math.max(parseInt(b.count || "1", 10) || 1, 1), 200);
+    const maxUses = Math.min(Math.max(parseInt(b.max_uses || "1", 10) || 1, 1), 100000);
+    const exp = b.expires_at ? new Date(b.expires_at) : null;
+    if (exp && isNaN(exp)) return res.status(400).json({ success: false, error: "Bad expiry date" });
+    const made = [];
+    for (let i = 0; i < count; i++) {
+      let code = count === 1 && b.code ? normCode(b.code) : (normCode(b.prefix || "DDP") + "-" + crypto.randomBytes(4).toString("hex").toUpperCase());
+      if (!code) return res.status(400).json({ success: false, error: "Bad code" });
+      const r = await pool.query(`INSERT INTO photo_coupons (code, max_uses, expires_at, note) VALUES ($1,$2,$3,$4) ON CONFLICT (code) DO NOTHING RETURNING code`,
+        [code, maxUses, exp, String(b.note || "").slice(0, 120)]);
+      if (r.rowCount) made.push(code); else if (count === 1) return res.status(409).json({ success: false, error: "That code already exists." });
+    }
+    res.json({ success: true, created: made });
+  });
+
+  // One personal coupon per athlete from an uploaded list. rows: [{bib, name, mobile}]. Safe to re-run: existing BIBs keep their code.
+  app.post("/api/photos/admin/coupons/bulk", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    const b = req.body || {};
+    const rows = (Array.isArray(b.rows) ? b.rows : []).slice(0, 5000);
+    const prefix = normCode(b.prefix || "DD") || "DD";
+    const exp = b.expires_at ? new Date(b.expires_at) : null;
+    const seen = new Set(), out = [];
+    for (const r of rows) {
+      const bib = normBib(r && r.bib);
+      if (!bib || seen.has(bib)) continue;
+      seen.add(bib);
+      const ex = await pool.query(`SELECT code FROM photo_coupons WHERE bib = $1 AND active ORDER BY created_at LIMIT 1`, [bib]);
+      let code = ex.rows[0] && ex.rows[0].code, status = "existing";
+      if (!code) {
+        for (let t = 0; t < 5 && !code; t++) {
+          const c = prefix + "-" + crypto.randomBytes(4).toString("hex").toUpperCase();
+          const ins = await pool.query(`INSERT INTO photo_coupons (code, bib, max_uses, expires_at, note) VALUES ($1,$2,1,$3,$4) ON CONFLICT (code) DO NOTHING RETURNING code`,
+            [c, bib, exp, String((r && r.name) || "").slice(0, 120)]);
+          if (ins.rowCount) { code = c; status = "new"; }
+        }
+      }
+      out.push({ bib, name: (r && r.name) || "", mobile: (r && r.mobile) || "", code, status });
+    }
+    res.json({ success: true, count: out.length, coupons: out });
+  });
+
+  app.get("/api/photos/admin/coupons", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    const q = await pool.query(`SELECT code, bib, max_uses, used_count, expires_at, note, active, created_at FROM photo_coupons ORDER BY created_at DESC LIMIT 500`);
+    res.json({ success: true, coupons: q.rows });
+  });
+
+  app.post("/api/photos/admin/coupons/toggle", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    const code = normCode((req.body || {}).code);
+    const q = await pool.query(`UPDATE photo_coupons SET active = $2 WHERE code = $1 RETURNING active`, [code, !!(req.body || {}).active]);
+    res.json({ success: q.rowCount > 0, active: q.rows[0] && q.rows[0].active });
+  });
+
+  // ================= Google Drive import (organiser) =================
+  // The Drive folder must be shared as "Anyone with the link – Viewer". Needs GOOGLE_API_KEY (Drive API enabled).
+  const job = { running: false, total: 0, done: 0, skipped: 0, failed: 0, errors: [], started: null, finished: null, folder: "", phase: "idle" };
+  const driveId = link => {
+    const t = String(link || "").trim();
+    const m = t.match(/\/folders\/([\w-]+)|[?&]id=([\w-]+)/);
+    return m ? (m[1] || m[2]) : (/^[\w-]{15,}$/.test(t) ? t : null);
+  };
+  async function driveList(root, key) {
+    const out = [], queue = [root];
+    while (queue.length) {
+      const folder = queue.shift(); let tok = "";
+      do {
+        const u = new URL("https://www.googleapis.com/drive/v3/files");
+        u.searchParams.set("q", "'" + folder + "' in parents and trashed = false");
+        u.searchParams.set("fields", "nextPageToken,files(id,name,mimeType,size)");
+        u.searchParams.set("pageSize", "1000"); u.searchParams.set("key", key);
+        u.searchParams.set("supportsAllDrives", "true"); u.searchParams.set("includeItemsFromAllDrives", "true");
+        if (tok) u.searchParams.set("pageToken", tok);
+        const r = await fetch(u), d = await r.json();
+        if (!r.ok) throw new Error((d.error && d.error.message) || "Google Drive error " + r.status);
+        (d.files || []).forEach(x => {
+          if (x.mimeType === "application/vnd.google-apps.folder") queue.push(x.id);
+          else if (x.mimeType === "image/jpeg" || /\.jpe?g$/i.test(x.name)) out.push(x);
+        });
+        tok = d.nextPageToken || "";
+      } while (tok);
+    }
+    return out;
+  }
+  const mins = t => { const m = String(t || "").match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i); if (!m) return null; let h = +m[1]; const pm = (m[3] || "").toUpperCase(); if (pm === "PM" && h < 12) h += 12; if (pm === "AM" && h === 12) h = 0; return h * 60 + +m[2]; };
+
+  async function watermarkBuf(buf) {
+    const sharp = require("sharp");
+    const m = await sharp(buf).rotate().resize({ width: 1000, withoutEnlargement: true }).toBuffer({ resolveWithObject: true });
+    const w = m.info.width, h = m.info.height, f = Math.round(w / 9);
+    const svg = Buffer.from(`<svg width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg"><g transform="rotate(-30 ${w / 2} ${h / 2})" font-family="Arial Black,Arial,sans-serif" font-weight="900" font-size="${f}" text-anchor="middle" fill="white" fill-opacity="0.55" stroke="black" stroke-opacity="0.35" stroke-width="2"><text x="${w / 2}" y="${h / 2 - f}">DEADLY DOZEN</text><text x="${w / 2}" y="${h / 2 + f * 0.2}">PREVIEW</text><text x="${w / 2}" y="${h / 2 + f * 1.4}">DEADLY DOZEN</text></g></svg>`);
+    return sharp(m.data).composite([{ input: svg }]).jpeg({ quality: 55 }).toBuffer();
+  }
+
+  async function importOne(file, key, windowMin, sched) {
+    const id = "g" + file.id;
+    if ((await pool.query(`SELECT 1 FROM photos WHERE id = $1`, [id])).rowCount) { job.skipped++; return; }
+    const r = await fetch("https://www.googleapis.com/drive/v3/files/" + file.id + "?alt=media&supportsAllDrives=true&key=" + key);
+    if (!r.ok) throw new Error("download failed (" + r.status + ")");
+    const buf = Buffer.from(await r.arrayBuffer());
+    const sharp = require("sharp"), exifr = require("exifr");
+    const meta = await sharp(buf).rotate().metadata();
+    const ex = await exifr.parse(buf, ["DateTimeOriginal"]).catch(() => null);
+    let taken = null, heat = [];
+    if (ex && ex.DateTimeOriginal instanceof Date) {
+      const d = ex.DateTimeOriginal;                       // camera wall-clock time (India time)
+      taken = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()) - 330 * 60000);
+      const wall = d.getHours() * 60 + d.getMinutes();
+      heat = sched.filter(w => w.m != null && wall >= w.m && wall < w.m + windowMin).map(w => w.key);
+    }
+    const med = await sharp(buf).rotate().resize({ width: 1400, withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
+    const pre = await watermarkBuf(buf);
+    const keys = { hd_key: "hd/" + id + ".jpg", med_key: "med/" + id + ".jpg", preview_key: "preview/" + id + ".jpg" };
+    s3();
+    const put = (Key, Body) => _s3.send(new _cmds.PutObjectCommand({ Bucket: cfg.bucket, Key, Body, ContentType: "image/jpeg" }));
+    await Promise.all([put(keys.hd_key, buf), put(keys.med_key, med), put(keys.preview_key, pre)]);
+    const { client, sdk } = rek();
+    await client.send(new sdk.IndexFacesCommand({ CollectionId: cfg.collection, Image: { Bytes: med }, ExternalImageId: id, MaxFaces: 15, QualityFilter: "AUTO" }));
+    const t = await client.send(new sdk.DetectTextCommand({ Image: { Bytes: med } }));
+    const bibs = [...new Set((t.TextDetections || []).filter(x => x.Type === "WORD" && x.Confidence > 85 && /^\d{3,6}$/.test(x.DetectedText)).map(x => x.DetectedText))];
+    await pool.query(
+      `INSERT INTO photos (id, hd_key, med_key, preview_key, taken_at, heat_keys, bibs, width, height) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (id) DO NOTHING`, [id, keys.hd_key, keys.med_key, keys.preview_key, taken, heat, bibs, meta.width, meta.height]);
+    job.done++;
+  }
+
+  async function runImport(root, key, windowMin) {
+    try {
+      job.phase = "listing";
+      const { client, sdk } = rek();
+      try { await client.send(new sdk.CreateCollectionCommand({ CollectionId: cfg.collection })); }
+      catch (e) { if (e.name !== "ResourceAlreadyExistsException") throw e; }
+      const sch = await pool.query(`SELECT category, wave, start_time FROM wave_schedule`);
+      const sched = sch.rows.map(r => ({ key: r.category + "-" + r.wave, m: mins(r.start_time) }));
+      const list = await driveList(root, key);
+      job.total = list.length; job.phase = "importing";
+      require("sharp").cache(false);
+      for (const f of list) {
+        try { await importOne(f, key, windowMin, sched); }
+        catch (e) { job.failed++; if (job.errors.length < 30) job.errors.push(f.name + ": " + e.message); }
+      }
+      job.phase = "finished";
+    } catch (e) { job.phase = "error"; job.errors.push(e.message); console.error("import error:", e); }
+    job.running = false; job.finished = new Date().toISOString();
+  }
+
+  app.post("/api/photos/admin/import", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    if (!cfg.bucket) return res.status(503).json({ success: false, error: "PHOTOS_BUCKET is not set in Render." });
+    const key = process.env.GOOGLE_API_KEY;
+    if (!key) return res.status(503).json({ success: false, error: "GOOGLE_API_KEY is not set in Render." });
+    if (job.running) return res.status(409).json({ success: false, error: "An import is already running." });
+    const root = driveId((req.body || {}).link);
+    if (!root) return res.status(400).json({ success: false, error: "That does not look like a Google Drive folder link." });
+    const windowMin = Math.min(Math.max(parseInt((req.body || {}).heat_minutes || "15", 10) || 15, 5), 90);
+    Object.assign(job, { running: true, total: 0, done: 0, skipped: 0, failed: 0, errors: [], started: new Date().toISOString(), finished: null, folder: root, phase: "listing" });
+    runImport(root, key, windowMin);
+    res.json({ success: true, started: true });
+  });
+
+  app.get("/api/photos/admin/import/status", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    res.json({ success: true, job });
   });
 
   return { markPaid, reconcileBib };
