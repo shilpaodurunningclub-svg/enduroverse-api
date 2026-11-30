@@ -48,6 +48,14 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       code TEXT PRIMARY KEY, max_uses INT DEFAULT 1, used_count INT DEFAULT 0, expires_at TIMESTAMPTZ,
       note TEXT, active BOOLEAN DEFAULT true, created_at TIMESTAMPTZ DEFAULT now())`);
     await pool.query(`ALTER TABLE photo_coupons ADD COLUMN IF NOT EXISTS bib TEXT`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_settings (k TEXT PRIMARY KEY, v TEXT)`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_otps (id SERIAL PRIMARY KEY, email TEXT, bib TEXT, code_hash TEXT, expires_at TIMESTAMPTZ, attempts INT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now())`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_athletes (bib TEXT, email TEXT, verified_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (bib, email))`);
+    await pool.query(`ALTER TABLE photo_athletes ADD COLUMN IF NOT EXISTS face_id TEXT`);
+    await pool.query(`ALTER TABLE photo_athletes ADD COLUMN IF NOT EXISTS face_at TIMESTAMPTZ`);
+    await pool.query(`ALTER TABLE photo_athletes ADD COLUMN IF NOT EXISTS face_main_id TEXT`);
+    await pool.query(`ALTER TABLE photo_orders ADD COLUMN IF NOT EXISTS email TEXT`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_activity (id SERIAL PRIMARY KEY, bib TEXT, email TEXT, action TEXT, detail TEXT, at TIMESTAMPTZ DEFAULT now())`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_coupon_uses (code TEXT, bib TEXT, used_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (code, bib))`);
   })().catch(e => console.error("photos schema error:", e));
 
@@ -55,6 +63,9 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   const normPhone = v => String(v || "").replace(/\D/g, "").slice(-10);
   const normBib = v => String(v || "").replace(/\s+/g, "").toUpperCase().slice(0, 12);
   const b64u = b => Buffer.from(b).toString("base64url");
+  const athColl = () => cfg.collection + "-athletes";
+  const logAct = (tok, action, detail) => pool.query(`INSERT INTO photo_activity (bib, email, action, detail) VALUES ($1,$2,$3,$4)`,
+    [tok && tok.bib || null, tok && tok.email || null, action, String(detail || "").slice(0, 200)]).catch(() => {});
   function signToken(payload) {
     const body = b64u(JSON.stringify(Object.assign({ exp: Date.now() + TOKEN_TTL_MS }, payload)));
     const mac = crypto.createHmac("sha256", cfg.tokenSecret).update(body).digest("base64url");
@@ -181,11 +192,150 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   const levelOf = tok => (tok && tok.lvl === "paid") ? "paid" : "preview";
   const pageOf = req => ({ limit: Math.min(parseInt(req.query.limit || "120", 10) || 120, MAX_RESULTS), offset: Math.max(parseInt(req.query.offset || "0", 10) || 0, 0) });
 
+
+  // ---------- gallery "link mode": payment on our site, photos stay on the photographer's platform ----------
+  async function getSettings() {
+    await ready;
+    const q = await pool.query(`SELECT k, v FROM photo_settings`);
+    const o = {}; q.rows.forEach(r => { o[r.k] = r.v; }); return o;
+  }
+  const okUrl = u => /^https:\/\/[^\s]+$/i.test(String(u || "")) ? String(u).slice(0, 500) : "";
+
+  app.get("/api/photos/gallery", async (req, res) => {
+    try {
+      const tok = tokenFrom(req);
+      if (!tok) return res.status(401).json({ success: false, error: "Please unlock with your BIB number first." });
+      const st = await getSettings();
+      if (tok.lvl !== "paid") return res.json({ success: true, level: "preview", preview_url: st.preview_url || "" });
+      res.json({ success: true, level: "paid", url: st.gallery_url || "", pin: st.gallery_pin || "", note: st.gallery_note || "" });
+    } catch (e) { console.error("gallery link error:", e); res.status(500).json({ success: false }); }
+  });
+
+  app.get("/api/photos/admin/settings", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    res.json({ success: true, settings: await getSettings() });
+  });
+  app.post("/api/photos/admin/settings", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    const b = req.body || {};
+    const vals = { mode: b.mode === "link" ? "link" : "import", gallery_url: okUrl(b.gallery_url), preview_url: okUrl(b.preview_url),
+      gallery_pin: String(b.gallery_pin || "").slice(0, 100), gallery_note: String(b.gallery_note || "").slice(0, 300) };
+    if (vals.mode === "link" && !vals.gallery_url) return res.status(400).json({ success: false, error: "Enter the gallery link (must start with https://)." });
+    for (const k of Object.keys(vals)) await pool.query(`INSERT INTO photo_settings (k, v) VALUES ($1,$2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v`, [k, vals[k]]);
+    res.json({ success: true });
+  });
+
+  // ================= BIB + email (OTP) verification =================
+  async function sendOtpMail(to, code) {
+    const useSmtp = !!(process.env.SMTP_HOST || process.env.EMAIL_USER);
+    const key = process.env.RESEND_API_KEY;
+    if (!useSmtp && !key) throw new Error("mail_not_configured");
+    const subject = "Your Deadly Dozen photo access code: " + code;
+    const html = `<div style="font-family:Arial,sans-serif;max-width:480px"><h2>Deadly Dozen India – Race Photos</h2><p>Your verification code is</p><p style="font-size:32px;letter-spacing:6px;font-weight:bold">${code}</p><p>It is valid for 10 minutes. If you did not ask for it, you can ignore this email.</p></div>`;
+    if (useSmtp) {
+      const nodemailer = require("nodemailer");
+      const port = parseInt(process.env.SMTP_PORT || "587", 10);
+      const user = process.env.SMTP_USER || process.env.EMAIL_USER, pass = process.env.SMTP_PASS || process.env.EMAIL_PASS;
+      const tx = nodemailer.createTransport({ host: process.env.SMTP_HOST || "smtp.gmail.com", port, secure: port === 465, auth: user ? { user, pass } : undefined });
+      await tx.sendMail({ from: process.env.MAIL_FROM || process.env.EMAIL_FROM || user, to, replyTo: "india@deadlydozen.in", subject, html });
+    } else {
+      const r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+        body: JSON.stringify({ reply_to: "india@deadlydozen.in", from: process.env.MAIL_FROM || "Deadly Dozen <onboarding@resend.dev>", to: [to], subject, html }) });
+      if (!r.ok) throw new Error("resend " + r.status);
+    }
+  }
+  const emailOk = e => /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(e);
+  const hashCode = (email, bib, code) => crypto.createHmac("sha256", cfg.tokenSecret).update(email + "|" + bib + "|" + code).digest("hex");
+
+  app.post("/api/photos/otp/send", async (req, res) => {
+    try {
+      await ready;
+      const bib = normBib((req.body || {}).bib), email = String((req.body || {}).email || "").trim().toLowerCase().slice(0, 254);
+      if (!bib || !emailOk(email)) return res.status(400).json({ success: false, error: "Enter your BIB number and a valid email address." });
+      if (limited("otps|" + req.ip, 8, 3600000) || limited("otpe|" + email + bib, 4, 900000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again in a few minutes." });
+      const a = await pool.query(`SELECT name FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [bib]);
+      if (!a.rowCount) return res.status(404).json({ success: false, error: "We could not find this BIB number. Please check it." });
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+      await pool.query(`DELETE FROM photo_otps WHERE email = $1 AND bib = $2`, [email, bib]);
+      await pool.query(`INSERT INTO photo_otps (email, bib, code_hash, expires_at) VALUES ($1,$2,$3, now() + interval '10 minutes')`, [email, bib, hashCode(email, bib, code)]);
+      try { await sendOtpMail(email, code); }
+      catch (e) { console.error("otp mail error:", e.message); return res.status(503).json({ success: false, error: "We could not send the email right now. Please try again shortly." }); }
+      res.json({ success: true });
+    } catch (e) { console.error("otp send error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
+  });
+
+  app.post("/api/photos/otp/verify", async (req, res) => {
+    try {
+      await ready;
+      const bib = normBib((req.body || {}).bib), email = String((req.body || {}).email || "").trim().toLowerCase().slice(0, 254);
+      const code = String((req.body || {}).code || "").replace(/\D/g, "").slice(0, 6);
+      if (!bib || !emailOk(email) || code.length !== 6) return res.status(400).json({ success: false, error: "Enter the 6-digit code from your email." });
+      if (limited("otpv|" + req.ip, 30, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
+      const q = await pool.query(`SELECT id, code_hash, attempts FROM photo_otps WHERE email = $1 AND bib = $2 AND expires_at > now() ORDER BY id DESC LIMIT 1`, [email, bib]);
+      const o = q.rows[0];
+      if (!o || o.attempts >= 5) return res.status(400).json({ success: false, error: "This code has expired. Please request a new one." });
+      const got = hashCode(email, bib, code), a = Buffer.from(got), b = Buffer.from(o.code_hash);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        await pool.query(`UPDATE photo_otps SET attempts = attempts + 1 WHERE id = $1`, [o.id]);
+        return res.status(400).json({ success: false, error: "That code is not correct." });
+      }
+      await pool.query(`DELETE FROM photo_otps WHERE email = $1 AND bib = $2`, [email, bib]);
+      await pool.query(`INSERT INTO photo_athletes (bib, email) VALUES ($1,$2) ON CONFLICT (bib, email) DO UPDATE SET verified_at = now()`, [bib, email]);
+      await reconcileBib(bib);
+      const source = await isPaid(bib), lvl = source ? "paid" : "preview";
+      const n = await pool.query(`SELECT name FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [bib]);
+      const hf = await pool.query(`SELECT face_main_id FROM photo_athletes WHERE bib = $1 AND email = $2`, [bib, email]);
+      res.json({ success: true, token: signToken({ bib, email, lvl }), level: lvl, source, name: n.rows[0] ? n.rows[0].name : "", bib, price: cfg.price, has_face: !!(hf.rows[0] && hf.rows[0].face_main_id) });
+    } catch (e) { console.error("otp verify error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
+  });
+
+  // organiser: who verified (for follow-up emails)
+  app.get("/api/photos/admin/athletes", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    const q = await pool.query(`SELECT a.bib, a.email, a.verified_at, (a.face_id IS NOT NULL) AS face_registered, a.face_at,
+        (SELECT count(*) FROM photo_activity x WHERE x.bib = a.bib AND x.email = a.email AND x.action = 'face_search')::int AS searches,
+        (SELECT count(*) FROM photo_activity x WHERE x.bib = a.bib AND x.email = a.email AND x.action IN ('download','zip'))::int AS downloads,
+        (SELECT count(*) FROM photo_activity x WHERE x.bib = a.bib AND x.email = a.email AND x.action = 'face_rejected')::int AS rejected
+      FROM photo_athletes a ORDER BY a.verified_at DESC LIMIT 2000`);
+    res.json({ success: true, athletes: q.rows });
+  });
+
+  // organiser: let an athlete register a different face (removes the saved face template)
+  app.post("/api/photos/admin/athletes/reset-face", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const bib = normBib((req.body || {}).bib);
+      const rows = (await pool.query(`SELECT face_id, face_main_id FROM photo_athletes WHERE bib = $1 AND (face_id IS NOT NULL OR face_main_id IS NOT NULL)`, [bib])).rows;
+      const { client, sdk } = rek();
+      const ids = rows.map(r => r.face_id).filter(f => f && f !== "existing");
+      try {
+        let tokn; const found = [];
+        do {
+          const out = await client.send(new sdk.ListFacesCommand({ CollectionId: athColl(), NextToken: tokn, MaxResults: 4096 }));
+          (out.Faces || []).forEach(f => { if (f.ExternalImageId === bib) found.push(f.FaceId); });
+          tokn = out.NextToken;
+        } while (tokn);
+        const all = [...new Set(ids.concat(found))];
+        if (all.length) await client.send(new sdk.DeleteFacesCommand({ CollectionId: athColl(), FaceIds: all }));
+      } catch (e) { if (e.name !== "ResourceNotFoundException") throw e; }
+      const mainIds = rows.map(r => r.face_main_id).filter(Boolean);
+      if (mainIds.length) { try { await client.send(new sdk.DeleteFacesCommand({ CollectionId: cfg.collection, FaceIds: mainIds })); } catch (e) { if (e.name !== "ResourceNotFoundException") throw e; } }
+      await pool.query(`UPDATE photo_athletes SET face_id = NULL, face_at = NULL, face_main_id = NULL WHERE bib = $1`, [bib]);
+      logAct({ bib }, "face_reset", "by organiser");
+      res.json({ success: true });
+    } catch (e) { console.error("reset face error:", e); res.status(500).json({ success: false, error: "Reset failed." }); }
+  });
+
   // ================= public API =================
   app.get("/api/photos/config", async (req, res) => {
     try {
       await heatLabels();
-      res.json({ success: true, price: cfg.price, configured: !!cfg.bucket, heats: _heatCache.list });
+      const st = await getSettings();
+      const link = st.mode === "link" && st.gallery_url;
+      res.json({ success: true, price: cfg.price, configured: !!cfg.bucket || !!link, heats: _heatCache.list, otp: true, browse: process.env.PHOTOS_ALLOW_BROWSE === "1", mode: link ? "link" : "import", preview_url: link ? (st.preview_url || "") : "" });
     } catch (e) { console.error("photos config error:", e); res.status(500).json({ success: false }); }
   });
 
@@ -207,6 +357,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
 
   // Name + heat
   app.get("/api/photos/search", async (req, res) => {
+    if (process.env.PHOTOS_ALLOW_BROWSE !== "1") return res.status(403).json({ success: false, error: "Please use selfie search to find your photos." });
     try {
       await ready;
       if (!needBucket(res)) return;
@@ -245,6 +396,8 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     try {
       await ready;
       if (!needBucket(res)) return;
+      const ftok = tokenFrom(req);
+      if (!ftok || !ftok.email) return res.status(401).json({ success: false, error: "Please verify your BIB number and email first." });
       if (limited("face|" + req.ip, 12, 3600000)) return res.status(429).json({ success: false, error: "Too many selfie searches. Please try again in an hour." });
       const b = req.body || {};
       if (b.consent !== true) return res.status(400).json({ success: false, error: "Please tick the consent box to search with your selfie." });
@@ -252,8 +405,56 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       if (!m) return res.status(400).json({ success: false, error: "Please upload a JPG or PNG selfie." });
       const bytes = Buffer.from(m[2], "base64");
       if (bytes.length > 5 * 1024 * 1024) return res.status(400).json({ success: false, error: "That image is too large. Please use a selfie under 5 MB." });
-      const level = levelOf(tokenFrom(req));
+      const level = levelOf(ftok);
       const { client, sdk } = rek();
+
+      // ---- tie this face to this BIB + email; refuse any other face ----
+      const ath = await pool.query(`SELECT face_id, face_main_id FROM photo_athletes WHERE bib = $1 AND email = $2`, [ftok.bib, ftok.email]);
+      if (!ath.rowCount) return res.status(401).json({ success: false, error: "Please verify your BIB number and email first." });
+      if (ath.rows[0].face_id && ath.rows[0].face_main_id) return res.status(403).json({ success: false, already: true, error: "Your face is already registered, so your photos load automatically. Selfie search is not available again. Contact india@deadlydozen.in to reset it." });
+      const ensureAth = async () => {
+        try { await client.send(new sdk.CreateCollectionCommand({ CollectionId: athColl() })); }
+        catch (e) { if (e.name !== "ResourceAlreadyExistsException") throw e; }
+      };
+      const searchAth = async () => {
+        try { return await client.send(new sdk.SearchFacesByImageCommand({ CollectionId: athColl(), Image: { Bytes: bytes }, FaceMatchThreshold: Math.max(cfg.threshold, 90), MaxFaces: 5, QualityFilter: "AUTO" })); }
+        catch (e) {
+          if (e.name === "ResourceNotFoundException") { await ensureAth(); return { FaceMatches: [] }; }
+          if (/no faces|InvalidParameter/i.test(String(e.name) + String(e.message))) { const er = new Error("noface"); er.noface = true; throw er; }
+          throw e;
+        }
+      };
+      try {
+        const mine = await searchAth();
+        const owners = (mine.FaceMatches || []).map(f => f.Face && f.Face.ExternalImageId).filter(Boolean);
+        if (ath.rows[0].face_id) {
+          if (!owners.includes(ftok.bib)) { logAct(ftok, "face_rejected", "does not match registered face"); return res.status(403).json({ success: false, error: "This selfie does not match the face registered for this BIB number." }); }
+        } else {
+          if (owners.some(o => o !== ftok.bib)) { logAct(ftok, "face_rejected", "face already registered to another BIB"); return res.status(409).json({ success: false, error: "This face is already registered to another BIB number. Please contact india@deadlydozen.in." }); }
+          if (!owners.includes(ftok.bib)) {
+            const idx = await client.send(new sdk.IndexFacesCommand({ CollectionId: athColl(), Image: { Bytes: bytes }, ExternalImageId: ftok.bib, MaxFaces: 1, QualityFilter: "AUTO" }));
+            const rec = idx.FaceRecords && idx.FaceRecords[0];
+            if (!rec) return res.status(422).json({ success: false, error: "We could not find a clear face in that selfie. Please use a well-lit, front-facing photo." });
+            await pool.query(`UPDATE photo_athletes SET face_id = $3, face_at = now() WHERE bib = $1 AND email = $2`, [ftok.bib, ftok.email, rec.Face.FaceId]);
+            logAct(ftok, "face_registered", rec.Face.FaceId);
+          } else {
+            await pool.query(`UPDATE photo_athletes SET face_id = COALESCE(face_id, 'existing'), face_at = COALESCE(face_at, now()) WHERE bib = $1 AND email = $2`, [ftok.bib, ftok.email]);
+          }
+        }
+      } catch (e) {
+        if (e.noface) return res.status(422).json({ success: false, error: "We could not find a clear face in that selfie. Please use a well-lit, front-facing photo." });
+        throw e;
+      }
+
+      // keep the face inside the photo collection so later visits load photos with no selfie
+      if (!ath.rows[0].face_main_id) {
+        try {
+          const im = await client.send(new sdk.IndexFacesCommand({ CollectionId: cfg.collection, Image: { Bytes: bytes }, ExternalImageId: "ath:" + ftok.bib, MaxFaces: 1, QualityFilter: "AUTO" }));
+          const rec = im.FaceRecords && im.FaceRecords[0];
+          if (rec) await pool.query(`UPDATE photo_athletes SET face_main_id = $3 WHERE bib = $1 AND email = $2`, [ftok.bib, ftok.email, rec.Face.FaceId]);
+        } catch (e) { if (e.name === "ResourceNotFoundException") console.error("photo collection missing – import photos first"); else throw e; }
+      }
+
       let ids = new Map();
       try {
         const out = await client.send(new sdk.SearchFacesByImageCommand({
@@ -268,15 +469,43 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         }
         throw e;
       }
-      if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. Try another selfie, or search by name and wave." });
+      if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. More photos are being added – please check again later." });
       const list = [...ids.keys()].slice(0, MAX_RESULTS);
       const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [list]);
+      logAct(ftok, "face_search", q.rowCount + " photos");
       res.json({ success: true, mode: "face", total: q.rowCount, level, photos: await shape(q.rows, level) });
     } catch (e) { console.error("face search error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
   });
 
+  // Returning athlete: load photos from the stored face (no selfie needed)
+  app.get("/api/photos/my", async (req, res) => {
+    try {
+      await ready;
+      if (!needBucket(res)) return;
+      const tok = tokenFrom(req);
+      if (!tok || !tok.email) return res.status(401).json({ success: false, error: "Please verify your BIB number and email first." });
+      const a = await pool.query(`SELECT face_main_id FROM photo_athletes WHERE bib = $1 AND email = $2`, [tok.bib, tok.email]);
+      if (!a.rowCount) return res.status(401).json({ success: false, error: "Please verify your BIB number and email first." });
+      if (!a.rows[0].face_main_id) return res.json({ success: true, needs_selfie: true, photos: [], total: 0 });
+      const { client, sdk } = rek();
+      const level = levelOf(tok), ids = new Set();
+      try {
+        const out = await client.send(new sdk.SearchFacesCommand({ CollectionId: cfg.collection, FaceId: a.rows[0].face_main_id, FaceMatchThreshold: cfg.threshold, MaxFaces: 4096 }));
+        (out.FaceMatches || []).forEach(f => { const id = f.Face && f.Face.ExternalImageId; if (id && !/^ath:/.test(id)) ids.add(id); });
+      } catch (e) {
+        if (e.name === "InvalidParameterException" || e.name === "ResourceNotFoundException") return res.json({ success: true, needs_selfie: false, mode: "face", photos: [], total: 0, level, message: "No matching photos yet. More photos are being added – please check again later." });
+        throw e;
+      }
+      if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. More photos are being added – please check again later." });
+      const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [[...ids].slice(0, MAX_RESULTS)]);
+      logAct(tok, "my_photos", q.rowCount + " photos");
+      res.json({ success: true, mode: "face", total: q.rowCount, level, photos: await shape(q.rows, level) });
+    } catch (e) { console.error("my photos error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
+  });
+
   // Photos where this athlete's BIB number was read
   app.get("/api/photos/mine", async (req, res) => {
+    if (process.env.PHOTOS_ALLOW_BROWSE !== "1") return res.status(403).json({ success: false, error: "Please use selfie search to find your photos." });
     try {
       await ready;
       if (!needBucket(res)) return;
@@ -305,7 +534,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const order = await r.json();
       if (!r.ok) { console.error("photo order error:", order); return res.status(502).json({ success: false, error: "Could not start payment." }); }
       const ath = await pool.query(`SELECT phone FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [tok.bib]);
-      await pool.query(`INSERT INTO photo_orders (order_id, bib, phone, amount) VALUES ($1,$2,$3,$4)`, [order.id, tok.bib, ath.rows[0] ? ath.rows[0].phone : null, order.amount]);
+      await pool.query(`INSERT INTO photo_orders (order_id, bib, phone, amount, email) VALUES ($1,$2,$3,$4,$5)`, [order.id, tok.bib, ath.rows[0] ? ath.rows[0].phone : null, order.amount, tok.email || null]);
       res.json({ success: true, key_id: rzp.keyId, order_id: order.id, amount: order.amount, bib: tok.bib });
     } catch (e) { console.error("photos pay order error:", e); res.status(500).json({ success: false, error: "Server error starting payment." }); }
   });
@@ -317,9 +546,9 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const expected = crypto.createHmac("sha256", rzp.secret).update(b.razorpay_order_id + "|" + b.razorpay_payment_id).digest("hex");
       if (!b.razorpay_signature || expected !== b.razorpay_signature) return res.status(400).json({ success: false, error: "Payment verification failed." });
       await markPaid(b.razorpay_order_id, b.razorpay_payment_id, null);
-      const o = await pool.query(`SELECT bib FROM photo_orders WHERE order_id = $1 AND status = 'paid'`, [b.razorpay_order_id]);
+      const o = await pool.query(`SELECT bib, email FROM photo_orders WHERE order_id = $1 AND status = 'paid'`, [b.razorpay_order_id]);
       if (!o.rowCount) return res.status(404).json({ success: false, error: "Order not found." });
-      res.json({ success: true, token: signToken({ bib: o.rows[0].bib, lvl: "paid" }), level: "paid" });
+      res.json({ success: true, token: signToken({ bib: o.rows[0].bib, email: o.rows[0].email || undefined, lvl: "paid" }), level: "paid" });
     } catch (e) { console.error("photos pay verify error:", e); res.status(500).json({ success: false, error: "Server error verifying payment." }); }
   });
 
@@ -331,6 +560,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       if (!tok || tok.lvl !== "paid") return res.status(403).json({ success: false, error: "Downloads are available after payment." });
       const q = await pool.query(`SELECT hd_key FROM photos WHERE id = $1`, [String(req.params.id).slice(0, 64)]);
       if (!q.rowCount) return res.status(404).json({ success: false, error: "Photo not found." });
+      logAct(tok, "download", req.params.id);
       const url = await sign(q.rows[0].hd_key, 300, { ResponseContentDisposition: 'attachment; filename="deadly-dozen-' + req.params.id + '.jpg"' });
       res.redirect(302, url);
     } catch (e) { console.error("photos download error:", e); res.status(500).json({ success: false }); }
@@ -345,6 +575,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const ids = String(req.query.ids || "").split(",").map(s => s.trim()).filter(Boolean).slice(0, MAX_RESULTS);
       if (!ids.length) return res.status(400).json({ success: false, error: "No photos selected." });
       const q = await pool.query(`SELECT id, hd_key FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [ids]);
+      logAct(tok, "zip", ids.length + " photos");
       const archiver = require("archiver");
       s3();
       res.setHeader("Content-Type", "application/zip");
@@ -427,7 +658,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         await pool.query(`INSERT INTO photo_coupon_uses (code, bib) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [code, tok.bib]);
       }
       await pool.query(`INSERT INTO photo_paid_bibs (bib, source) VALUES ($1,$2) ON CONFLICT (bib) DO NOTHING`, [tok.bib, "coupon:" + code]);
-      res.json({ success: true, token: signToken({ bib: tok.bib, lvl: "paid" }), level: "paid" });
+      res.json({ success: true, token: signToken({ bib: tok.bib, email: tok.email, lvl: "paid" }), level: "paid" });
     } catch (e) { console.error("coupon error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
   });
 
@@ -676,21 +907,27 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       } while (token);
       job.total = objs.length; job.phase = "importing";
       require("sharp").cache(false);
-      for (const key of objs) {
-        try {
-          const id = "s" + crypto.createHash("sha1").update(key).digest("hex").slice(0, 16);
-          if ((await pool.query(`SELECT 1 FROM photos WHERE id = $1`, [id])).rowCount) { job.skipped++; continue; }
-          const o = await src.send(new _cmds.GetObjectCommand({ Bucket: from, Key: key }));
-          const buf = Buffer.from(await o.Body.transformToByteArray());
-          let hdKey = key;
-          if (external) {   // keep our own copy of the original so HD downloads work from our bucket
-            hdKey = "hd/" + id + ".jpg";
-            await _s3.send(new _cmds.PutObjectCommand({ Bucket: cfg.bucket, Key: hdKey, Body: buf, ContentType: "image/jpeg" }));
-          }
-          await indexBuffer(id, hdKey, buf, windowMin, sched);
-          job.done++;
-        } catch (e) { job.failed++; if (job.errors.length < 30) job.errors.push(key + ": " + e.message); }
-      }
+      const conc = Math.min(Math.max(parseInt(process.env.PHOTOS_IMPORT_CONCURRENCY || "3", 10) || 3, 1), 8);
+      let next = 0;
+      const worker = async () => {
+        while (next < objs.length) {
+          const key = objs[next++];
+          try {
+            const id = "s" + crypto.createHash("sha1").update(key).digest("hex").slice(0, 16);
+            if ((await pool.query(`SELECT 1 FROM photos WHERE id = $1`, [id])).rowCount) { job.skipped++; continue; }
+            const o = await src.send(new _cmds.GetObjectCommand({ Bucket: from, Key: key }));
+            const buf = Buffer.from(await o.Body.transformToByteArray());
+            let hdKey = key;
+            if (external) {   // keep our own copy of the original so HD downloads work from our bucket
+              hdKey = "hd/" + id + ".jpg";
+              await _s3.send(new _cmds.PutObjectCommand({ Bucket: cfg.bucket, Key: hdKey, Body: buf, ContentType: "image/jpeg" }));
+            }
+            await indexBuffer(id, hdKey, buf, windowMin, sched);
+            job.done++;
+          } catch (e) { job.failed++; if (job.errors.length < 30) job.errors.push(key + ": " + e.message); }
+        }
+      };
+      await Promise.all(Array.from({ length: conc }, worker));
       job.phase = "finished";
     } catch (e) { job.phase = "error"; job.errors.push(e.message); console.error("s3 import error:", e); }
     job.running = false; job.finished = new Date().toISOString();
