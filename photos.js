@@ -688,5 +688,55 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     res.json({ success: true, started: true });
   });
 
+  // ================= bulk delete (organiser) =================
+  // scope "all" or "wave" (+ wave key like "Solo-1"). dry_run returns the count only; the real delete needs confirm:"DELETE".
+  // Originals that were imported in place from your own bucket are NOT deleted (only files this site created: hd/ med/ preview/).
+  app.post("/api/photos/admin/delete", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {};
+      if (job.running) return res.status(409).json({ success: false, error: "An import is running. Wait for it to finish." });
+      const scope = b.scope === "wave" ? "wave" : "all";
+      const wave = String(b.wave || "").slice(0, 30);
+      if (scope === "wave" && !wave) return res.status(400).json({ success: false, error: "Choose a wave." });
+      const q = scope === "all"
+        ? await pool.query(`SELECT id, hd_key, med_key, preview_key FROM photos`)
+        : await pool.query(`SELECT id, hd_key, med_key, preview_key FROM photos WHERE $1 = ANY(heat_keys)`, [wave]);
+      const rows = q.rows;
+      if (b.dry_run) return res.json({ success: true, count: rows.length });
+      if (b.confirm !== "DELETE") return res.status(400).json({ success: false, error: 'Type DELETE to confirm.' });
+      if (!rows.length) return res.json({ success: true, deleted: 0 });
+      if (!needBucket(res)) return;
+      const ids = rows.map(r => r.id);
+      const keys = [];
+      rows.forEach(r => { keys.push(r.med_key, r.preview_key); if (/^hd\//.test(r.hd_key)) keys.push(r.hd_key); });
+      s3();
+      let objectErrors = 0;
+      for (let i = 0; i < keys.length; i += 1000) {
+        const out = await _s3.send(new _cmds.DeleteObjectsCommand({ Bucket: cfg.bucket, Delete: { Objects: keys.slice(i, i + 1000).map(Key => ({ Key })), Quiet: true } }));
+        objectErrors += (out.Errors || []).length;
+      }
+      // faces: whole collection for "all", otherwise only the faces of these photos
+      const { client, sdk } = rek();
+      if (scope === "all") {
+        try { await client.send(new sdk.DeleteCollectionCommand({ CollectionId: cfg.collection })); }
+        catch (e) { if (e.name !== "ResourceNotFoundException") throw e; }
+      } else {
+        const want = new Set(ids); let token; const faceIds = [];
+        do {
+          const out = await client.send(new sdk.ListFacesCommand({ CollectionId: cfg.collection, NextToken: token, MaxResults: 4096 }));
+          (out.Faces || []).forEach(f => { if (want.has(f.ExternalImageId)) faceIds.push(f.FaceId); });
+          token = out.NextToken;
+        } while (token);
+        for (let i = 0; i < faceIds.length; i += 4096) {
+          await client.send(new sdk.DeleteFacesCommand({ CollectionId: cfg.collection, FaceIds: faceIds.slice(i, i + 4096) }));
+        }
+      }
+      await pool.query(`DELETE FROM photos WHERE id = ANY($1)`, [ids]);
+      res.json({ success: true, deleted: ids.length, file_errors: objectErrors });
+    } catch (e) { console.error("photos delete error:", e); res.status(500).json({ success: false, error: "Delete failed: " + (e.message || "server error") }); }
+  });
+
   return { markPaid, reconcileBib };
 };
