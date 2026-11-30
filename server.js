@@ -746,6 +746,7 @@ app.post("/api/mini-challenge-reconcile", async (req, res) => {
 
 // Razorpay webhook (optional): set RAZORPAY_WEBHOOK_SECRET in Render and add
 // https://enduroverse-api.onrender.com/api/razorpay-webhook in Razorpay with events payment.captured and order.paid.
+let photosApi = null;
 app.post("/api/razorpay-webhook", async (req, res) => {
   const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
   if (!secret) return res.status(503).json({ success: false, error: "webhook_not_configured" });
@@ -758,6 +759,7 @@ app.post("/api/razorpay-webhook", async (req, res) => {
     const pay = ev.payload && ev.payload.payment && ev.payload.payment.entity;
     if ((ev.event === "payment.captured" || ev.event === "order.paid") && pay && pay.order_id && pay.status === "captured") {
       await markMiniPaid(pay.order_id, pay.id, pay.amount);
+      if (photosApi) await photosApi.markPaid(pay.order_id, pay.id, pay.amount);
     }
     res.json({ success: true });
   } catch (err) {
@@ -1184,6 +1186,9 @@ app.post("/api/find-wave", async (req, res) => {
     res.status(500).json({ success: false, error: "Server error. Please try again." });
   }
 });
+
+// Photo gallery (/photos): see photos.js
+photosApi = require("./photos")({ app, pool, adminPassword: SPEC_ADMIN_PASSWORD, rzp: { keyId: RZP_KEY_ID, secret: RZP_KEY_SECRET } });
 
 const PORT = process.env.PORT || 3000;
 initSchema()
