@@ -255,7 +255,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       if (!bib || !emailOk(email)) return res.status(400).json({ success: false, error: "Enter your BIB number and a valid email address." });
       if (limited("otps|" + req.ip, 8, 3600000) || limited("otpe|" + email + bib, 4, 900000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again in a few minutes." });
       const a = await pool.query(`SELECT name FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [bib]);
-      if (!a.rowCount) return res.status(404).json({ success: false, error: "We could not find this BIB number. Please check it." });
+      if (!a.rowCount && !(await isPaid(bib))) return res.status(404).json({ success: false, error: "We could not find this BIB number. Please check it." });
       const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
       await pool.query(`DELETE FROM photo_otps WHERE email = $1 AND bib = $2`, [email, bib]);
       await pool.query(`INSERT INTO photo_otps (email, bib, code_hash, expires_at) VALUES ($1,$2,$3, now() + interval '10 minutes')`, [email, bib, hashCode(email, bib, code)]);
@@ -300,6 +300,33 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         (SELECT count(*) FROM photo_activity x WHERE x.bib = a.bib AND x.email = a.email AND x.action = 'face_rejected')::int AS rejected
       FROM photo_athletes a ORDER BY a.verified_at DESC LIMIT 2000`);
     res.json({ success: true, athletes: q.rows });
+  });
+
+  // organiser: look up one BIB (or part of a name / email) – race list, paid status, verification, face, orders, coupons
+  app.get("/api/photos/admin/lookup", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const raw = String(req.query.q || "").trim().slice(0, 80);
+      if (!raw) return res.status(400).json({ success: false, error: "Type a BIB, name or email." });
+      const like = "%" + raw.toLowerCase().replace(/[%_]/g, "") + "%", bib = normBib(raw);
+      const race = await pool.query(`SELECT DISTINCT name, upper(replace(bib,' ','')) AS bib FROM wave_phones
+        WHERE upper(replace(bib,' ','')) = $1 OR lower(name) LIKE $2 ORDER BY bib LIMIT 15`, [bib, like]);
+      const bibs = [...new Set([bib, ...race.rows.map(r => r.bib)].filter(Boolean))];
+      const out = [];
+      for (const b of bibs.slice(0, 15)) {
+        const nm = race.rows.find(r => r.bib === b);
+        const paid = await pool.query(`SELECT source FROM photo_paid_bibs WHERE bib = $1`, [b]);
+        const ath = await pool.query(`SELECT email, verified_at, (face_id IS NOT NULL) AS face_registered FROM photo_athletes WHERE bib = $1 ORDER BY verified_at DESC`, [b]);
+        const ord = await pool.query(`SELECT status, amount FROM photo_orders WHERE bib = $1`, [b]);
+        const cp = await pool.query(`SELECT code, used_count, max_uses, active FROM photo_coupons WHERE bib = $1`, [b]).catch(() => ({ rows: [] }));
+        const ph = await pool.query(`SELECT count(*)::int AS n FROM photos WHERE $1 = ANY(bibs)`, [b]);
+        out.push({ bib: b, in_race_list: !!nm, name: nm ? nm.name : "", paid: !!paid.rowCount, paid_source: paid.rows[0] ? paid.rows[0].source : "",
+          emails: ath.rows, orders: ord.rows, coupons: cp.rows, photos_tagged: ph.rows[0].n });
+      }
+      const byEmail = await pool.query(`SELECT bib, email, verified_at, (face_id IS NOT NULL) AS face_registered FROM photo_athletes WHERE lower(email) LIKE $1 ORDER BY verified_at DESC LIMIT 15`, [like]);
+      res.json({ success: true, query: raw, results: out, by_email: byEmail.rows });
+    } catch (e) { console.error("lookup error:", e); res.status(500).json({ success: false, error: "Server error" }); }
   });
 
   // organiser: let an athlete register a different face (removes the saved face template)
