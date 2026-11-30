@@ -215,14 +215,14 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const heat = String(req.query.heat || "").slice(0, 30);
       const name = String(req.query.name || "").trim().slice(0, 80);
       const { limit, offset } = pageOf(req);
-      if (!heat) return res.status(400).json({ success: false, error: "Please choose your heat." });
+      if (!heat) return res.status(400).json({ success: false, error: "Please choose your wave." });
       let bibs = [], matchedNames = [];
       if (name) {
         const [cat, wave] = heat.split("-");
         const sch = await pool.query(`SELECT names FROM wave_schedule WHERE category = $1 AND wave = $2::int`, [cat, wave]);
         const lc = name.toLowerCase();
         (sch.rows[0] ? sch.rows[0].names : []).forEach(n => { if (String(n).toLowerCase().includes(lc)) matchedNames.push(n); });
-        if (!matchedNames.length) return res.json({ success: true, mode: "none", photos: [], total: 0, message: "No athlete or team with that name in this heat. Check the spelling or the heat." });
+        if (!matchedNames.length) return res.json({ success: true, mode: "none", photos: [], total: 0, message: "No athlete or team with that name in this wave. Check the spelling or the wave." });
         const b = await pool.query(`SELECT DISTINCT upper(replace(bib,' ','')) AS bib FROM wave_phones WHERE name = ANY($1) AND bib IS NOT NULL AND bib <> ''`, [matchedNames]);
         bibs = b.rows.map(r => r.bib);
       }
@@ -268,7 +268,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         }
         throw e;
       }
-      if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. Try another selfie, or search by name and heat." });
+      if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. Try another selfie, or search by name and wave." });
       const list = [...ids.keys()].slice(0, MAX_RESULTS);
       const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [list]);
       res.json({ success: true, mode: "face", total: q.rowCount, level, photos: await shape(q.rows, level) });
@@ -603,6 +603,89 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   app.get("/api/photos/admin/import/status", async (req, res) => {
     if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
     res.json({ success: true, job });
+  });
+
+  // ================= import photos that are already in the S3 bucket =================
+  async function indexBuffer(id, hdKey, buf, windowMin, sched) {
+    const sharp = require("sharp"), exifr = require("exifr");
+    const meta = await sharp(buf).rotate().metadata();
+    const ex = await exifr.parse(buf, ["DateTimeOriginal"]).catch(() => null);
+    let taken = null, heat = [];
+    if (ex && ex.DateTimeOriginal instanceof Date) {
+      const d = ex.DateTimeOriginal;
+      taken = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()) - 330 * 60000);
+      const wall = d.getHours() * 60 + d.getMinutes();
+      heat = sched.filter(w => w.m != null && wall >= w.m && wall < w.m + windowMin).map(w => w.key);
+    }
+    const med = await sharp(buf).rotate().resize({ width: 1400, withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
+    const pre = await watermarkBuf(buf);
+    const keys = { med_key: "med/" + id + ".jpg", preview_key: "preview/" + id + ".jpg" };
+    s3();
+    const put = (Key, Body) => _s3.send(new _cmds.PutObjectCommand({ Bucket: cfg.bucket, Key, Body, ContentType: "image/jpeg" }));
+    await Promise.all([put(keys.med_key, med), put(keys.preview_key, pre)]);
+    const { client, sdk } = rek();
+    await client.send(new sdk.IndexFacesCommand({ CollectionId: cfg.collection, Image: { Bytes: med }, ExternalImageId: id, MaxFaces: 15, QualityFilter: "AUTO" }));
+    const t = await client.send(new sdk.DetectTextCommand({ Image: { Bytes: med } }));
+    const bibs = [...new Set((t.TextDetections || []).filter(x => x.Type === "WORD" && x.Confidence > 85 && /^\d{3,6}$/.test(x.DetectedText)).map(x => x.DetectedText))];
+    await pool.query(
+      `INSERT INTO photos (id, hd_key, med_key, preview_key, taken_at, heat_keys, bibs, width, height) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (id) DO NOTHING`, [id, hdKey, keys.med_key, keys.preview_key, taken, heat, bibs, meta.width, meta.height]);
+  }
+
+  async function runImportS3(prefix, windowMin, srcBucket, srcRegion) {
+    try {
+      job.phase = "listing";
+      const { client, sdk } = rek();
+      try { await client.send(new sdk.CreateCollectionCommand({ CollectionId: cfg.collection })); }
+      catch (e) { if (e.name !== "ResourceAlreadyExistsException") throw e; }
+      const sch = await pool.query(`SELECT category, wave, start_time FROM wave_schedule`);
+      const sched = sch.rows.map(r => ({ key: r.category + "-" + r.wave, m: mins(r.start_time) }));
+      s3();
+      const external = srcBucket && srcBucket !== cfg.bucket;
+      const src = external ? new _cmds.S3Client({ region: srcRegion || cfg.region }) : _s3;
+      const from = external ? srcBucket : cfg.bucket;
+      const objs = []; let token;
+      do {
+        const r = await src.send(new _cmds.ListObjectsV2Command({ Bucket: from, Prefix: prefix, ContinuationToken: token }));
+        (r.Contents || []).forEach(o => {
+          if (/\.jpe?g$/i.test(o.Key) && !/^(med|preview)\//.test(o.Key)) objs.push(o.Key);
+        });
+        token = r.IsTruncated ? r.NextContinuationToken : undefined;
+      } while (token);
+      job.total = objs.length; job.phase = "importing";
+      require("sharp").cache(false);
+      for (const key of objs) {
+        try {
+          const id = "s" + crypto.createHash("sha1").update(key).digest("hex").slice(0, 16);
+          if ((await pool.query(`SELECT 1 FROM photos WHERE id = $1`, [id])).rowCount) { job.skipped++; continue; }
+          const o = await src.send(new _cmds.GetObjectCommand({ Bucket: from, Key: key }));
+          const buf = Buffer.from(await o.Body.transformToByteArray());
+          let hdKey = key;
+          if (external) {   // keep our own copy of the original so HD downloads work from our bucket
+            hdKey = "hd/" + id + ".jpg";
+            await _s3.send(new _cmds.PutObjectCommand({ Bucket: cfg.bucket, Key: hdKey, Body: buf, ContentType: "image/jpeg" }));
+          }
+          await indexBuffer(id, hdKey, buf, windowMin, sched);
+          job.done++;
+        } catch (e) { job.failed++; if (job.errors.length < 30) job.errors.push(key + ": " + e.message); }
+      }
+      job.phase = "finished";
+    } catch (e) { job.phase = "error"; job.errors.push(e.message); console.error("s3 import error:", e); }
+    job.running = false; job.finished = new Date().toISOString();
+  }
+
+  app.post("/api/photos/admin/import-s3", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    if (!cfg.bucket) return res.status(503).json({ success: false, error: "PHOTOS_BUCKET is not set in Render." });
+    if (job.running) return res.status(409).json({ success: false, error: "An import is already running." });
+    const prefix = String((req.body || {}).prefix || "").replace(/^\/+/, "").slice(0, 300);
+    const windowMin = Math.min(Math.max(parseInt((req.body || {}).heat_minutes || "15", 10) || 15, 5), 90);
+    const srcBucket = String((req.body || {}).source_bucket || "").trim().slice(0, 100);
+    const srcRegion = String((req.body || {}).source_region || "").trim().slice(0, 30);
+    Object.assign(job, { running: true, total: 0, done: 0, skipped: 0, failed: 0, errors: [], started: new Date().toISOString(), finished: null, folder: "s3:" + (srcBucket || cfg.bucket) + "/" + prefix, phase: "listing" });
+    runImportS3(prefix, windowMin, srcBucket, srcRegion);
+    res.json({ success: true, started: true });
   });
 
   return { markPaid, reconcileBib };
