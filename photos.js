@@ -462,6 +462,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     for (const r of rows) {
       const bib = normBib(r && r.bib);
       if (!bib || seen.has(bib)) continue;
+      if (!/^[A-Z0-9-]*\d[A-Z0-9-]*$/.test(bib)) continue;   // a BIB must contain a digit; skips summary/label rows
       seen.add(bib);
       const ex = await pool.query(`SELECT code FROM photo_coupons WHERE bib = $1 AND active ORDER BY created_at LIMIT 1`, [bib]);
       let code = ex.rows[0] && ex.rows[0].code, status = "existing";
@@ -476,6 +477,27 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       out.push({ bib, name: (r && r.name) || "", mobile: (r && r.mobile) || "", code, status });
     }
     res.json({ success: true, count: out.length, coupons: out });
+  });
+
+  // delete coupons: {codes:[...]} or {scope:"unused"|"all"}
+  app.post("/api/photos/admin/coupons/delete", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {};
+      let del;
+      if (Array.isArray(b.codes)) {
+        const codes = b.codes.map(normCode).filter(Boolean).slice(0, 5000);
+        del = await pool.query(`DELETE FROM photo_coupons WHERE code = ANY($1) RETURNING code`, [codes]);
+      } else if (b.scope === "unused") {
+        del = await pool.query(`DELETE FROM photo_coupons WHERE used_count = 0 RETURNING code`);
+      } else if (b.scope === "all") {
+        del = await pool.query(`DELETE FROM photo_coupons RETURNING code`);
+      } else return res.status(400).json({ success: false, error: "Nothing selected." });
+      const gone = del.rows.map(r => r.code);
+      if (gone.length) await pool.query(`DELETE FROM photo_coupon_uses WHERE code = ANY($1)`, [gone]);
+      res.json({ success: true, deleted: gone.length });
+    } catch (e) { console.error("coupon delete error:", e); res.status(500).json({ success: false, error: "Delete failed." }); }
   });
 
   app.get("/api/photos/admin/coupons", async (req, res) => {
