@@ -1032,6 +1032,49 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     res.json({ success: true, started: true });
   });
 
+  // ================= switch HD downloads to a folder of full-size files (organiser) =================
+  // Matches each gallery photo to a file in `prefix` by file name (ignoring a leading "upload-" and the extension) and
+  // points its HD download at that file. Nothing is re-scanned or re-created. dry_run only reports.
+  app.post("/api/photos/admin/link-hd", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      if (!needBucket(res)) return;
+      const b = req.body || {};
+      const prefix = String(b.prefix || "hd/").replace(/^\/+/, "").slice(0, 300);
+      const minBytes = Math.max(0, parseInt(b.min_kb || "150", 10) || 0) * 1024;
+      const norm = k => String(k || "").split("/").pop().replace(/\.[^.]+$/, "").replace(/^upload-/i, "").toLowerCase();
+      s3();
+      const files = new Map(); let token, listed = 0, small = 0; const sizes = [];
+      do {
+        const r = await _s3.send(new _cmds.ListObjectsV2Command({ Bucket: cfg.bucket, Prefix: prefix, ContinuationToken: token }));
+        (r.Contents || []).forEach(o => {
+          if (!/\.jpe?g$/i.test(o.Key)) return;
+          listed++; sizes.push(o.Size || 0);
+          if ((o.Size || 0) < minBytes) { small++; return; }
+          const n = norm(o.Key), cur = files.get(n);
+          if (!cur || (o.Size || 0) > cur.size) files.set(n, { key: o.Key, size: o.Size || 0 });
+        });
+        token = r.IsTruncated ? r.NextContinuationToken : undefined;
+      } while (token);
+      const photos = (await pool.query(`SELECT id, hd_key FROM photos`)).rows;
+      let matched = 0, already = 0; const updates = []; const unmatched = [];
+      for (const ph of photos) {
+        const f = files.get(norm(ph.hd_key));
+        if (!f) { if (unmatched.length < 8) unmatched.push(ph.hd_key.split("/").pop()); continue; }
+        if (f.key === ph.hd_key) { already++; continue; }
+        matched++; updates.push([ph.id, f.key]);
+      }
+      sizes.sort((x, y) => x - y);
+      const kb = v => Math.round((v || 0) / 1024);
+      const stats = { files_found: listed, too_small: small, min_kb: kb(sizes[0]), median_kb: kb(sizes[Math.floor(sizes.length / 2)]), max_kb: kb(sizes[sizes.length - 1]) };
+      if (b.dry_run) return res.json({ success: true, dry_run: true, gallery_photos: photos.length, will_switch: matched, already_linked: already, no_match: photos.length - matched - already, sample_unmatched: unmatched, ...stats });
+      if (b.confirm !== "APPLY") return res.status(400).json({ success: false, error: "Type APPLY to confirm." });
+      for (const [id, key] of updates) await pool.query(`UPDATE photos SET hd_key = $2 WHERE id = $1`, [id, key]);
+      res.json({ success: true, switched: updates.length, already_linked: already, no_match: photos.length - matched - already, ...stats });
+    } catch (e) { console.error("link-hd error:", e); res.status(500).json({ success: false, error: "Could not read the folder. Check the folder name and the bucket permissions." }); }
+  });
+
   // ================= bulk delete (organiser) =================
   // scope "all" or "wave" (+ wave key like "Solo-1"). dry_run returns the count only; the real delete needs confirm:"DELETE".
   // Originals that were imported in place from your own bucket are NOT deleted (only files this site created: hd/ med/ preview/).
