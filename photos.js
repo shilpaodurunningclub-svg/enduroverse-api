@@ -356,6 +356,29 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     } catch (e) { console.error("reset face error:", e); res.status(500).json({ success: false, error: "Reset failed." }); }
   });
 
+  // organiser: every BIB the gallery knows about (race list + paid list + coupon BIBs). No phone numbers.
+  app.get("/api/photos/admin/bibs", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const q = await pool.query(`
+        WITH all_bibs AS (
+          SELECT upper(replace(bib,' ','')) AS bib, max(name) AS name FROM wave_phones WHERE bib IS NOT NULL AND bib <> '' GROUP BY 1
+          UNION SELECT bib, NULL FROM photo_paid_bibs
+          UNION SELECT upper(replace(bib,' ','')), NULL FROM photo_coupons WHERE bib IS NOT NULL AND bib <> ''
+        ), b AS (SELECT bib, max(name) AS name FROM all_bibs GROUP BY bib)
+        SELECT b.bib, COALESCE(b.name,'') AS name,
+          EXISTS (SELECT 1 FROM wave_phones w WHERE upper(replace(w.bib,' ','')) = b.bib) AS in_race_list,
+          EXISTS (SELECT 1 FROM photo_paid_bibs p WHERE p.bib = b.bib) AS paid_list,
+          EXISTS (SELECT 1 FROM photo_coupons c WHERE upper(replace(c.bib,' ','')) = b.bib) AS has_coupon,
+          EXISTS (SELECT 1 FROM photo_orders o WHERE o.bib = b.bib AND o.status = 'paid') AS bought,
+          (SELECT count(*)::int FROM photo_athletes a WHERE a.bib = b.bib) AS verified_emails,
+          EXISTS (SELECT 1 FROM photo_athletes a WHERE a.bib = b.bib AND a.face_id IS NOT NULL) AS face_registered
+        FROM b ORDER BY b.bib`);
+      res.json({ success: true, total: q.rowCount, bibs: q.rows });
+    } catch (e) { console.error("bibs list error:", e); res.status(500).json({ success: false, error: "Server error" }); }
+  });
+
   // organiser: delete one verified athlete entry (BIB + email) and its saved face templates.
   // Orders, paid status and coupons are NOT touched. The athlete can verify and register again afterwards.
   app.post("/api/photos/admin/athletes/delete", async (req, res) => {
