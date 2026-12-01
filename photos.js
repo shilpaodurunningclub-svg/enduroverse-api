@@ -356,6 +356,41 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     } catch (e) { console.error("reset face error:", e); res.status(500).json({ success: false, error: "Reset failed." }); }
   });
 
+  // organiser: delete one verified athlete entry (BIB + email) and its saved face templates.
+  // Orders, paid status and coupons are NOT touched. The athlete can verify and register again afterwards.
+  app.post("/api/photos/admin/athletes/delete", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const bib = normBib((req.body || {}).bib), email = String((req.body || {}).email || "").trim().toLowerCase();
+      if (!bib || !email) return res.status(400).json({ success: false, error: "BIB and email are required." });
+      const row = (await pool.query(`SELECT face_id, face_main_id FROM photo_athletes WHERE bib = $1 AND lower(email) = $2`, [bib, email])).rows[0];
+      if (!row) return res.status(404).json({ success: false, error: "Entry not found." });
+      const others = (await pool.query(`SELECT count(*)::int AS n FROM photo_athletes WHERE bib = $1 AND lower(email) <> $2`, [bib, email])).rows[0].n;
+      if (row.face_id || row.face_main_id) {
+        const { client, sdk } = rek();
+        try {
+          const all = row.face_id && row.face_id !== "existing" ? [row.face_id] : [];
+          if (!others) { // nobody else uses this BIB, so sweep every face stored under it
+            let tokn;
+            do {
+              const out = await client.send(new sdk.ListFacesCommand({ CollectionId: athColl(), NextToken: tokn, MaxResults: 4096 }));
+              (out.Faces || []).forEach(f => { if (f.ExternalImageId === bib) all.push(f.FaceId); });
+              tokn = out.NextToken;
+            } while (tokn);
+          }
+          const uniq = [...new Set(all)];
+          if (uniq.length) await client.send(new sdk.DeleteFacesCommand({ CollectionId: athColl(), FaceIds: uniq }));
+        } catch (e) { if (e.name !== "ResourceNotFoundException") throw e; }
+        if (row.face_main_id) { try { await client.send(new sdk.DeleteFacesCommand({ CollectionId: cfg.collection, FaceIds: [row.face_main_id] })); } catch (e) { if (e.name !== "ResourceNotFoundException") throw e; } }
+      }
+      await pool.query(`DELETE FROM photo_athletes WHERE bib = $1 AND lower(email) = $2`, [bib, email]);
+      await pool.query(`DELETE FROM photo_otps WHERE bib = $1 AND lower(email) = $2`, [bib, email]);
+      logAct({ bib, email }, "entry_deleted", "by organiser");
+      res.json({ success: true });
+    } catch (e) { console.error("delete athlete error:", e); res.status(500).json({ success: false, error: "Delete failed." }); }
+  });
+
   // ================= public API =================
   app.get("/api/photos/config", async (req, res) => {
     try {
