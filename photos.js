@@ -1130,5 +1130,63 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     } catch (e) { console.error("photos delete error:", e); res.status(500).json({ success: false, error: "Delete failed: " + (e.message || "server error") }); }
   });
 
+  // ================= remove old small photos that now have a full-size twin (organiser) =================
+  // A gallery photo whose file is NOT under `prefix` (default "hd-full/") is "old". It is removed only when a gallery photo that IS under
+  // `prefix` has the same file name AND the same shape (width : height). Old photos without such a twin are kept.
+  // dry_run (default) only counts. The real run needs confirm:"DELETE". Files in your own folders (Shared with me/...) are never deleted.
+  app.post("/api/photos/admin/clean-old", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      if (!needBucket(res)) return;
+      if (job.running) return res.status(409).json({ success: false, error: "An import is running. Wait for it to finish." });
+      const b = req.body || {};
+      const prefix = String(b.prefix || "hd-full/").replace(/^\/+/, "").slice(0, 300);
+      const real = b.confirm === "DELETE" && b.dry_run !== true;
+      const norm = k => String(k || "").split("/").pop().replace(/\.[^.]+$/, "").replace(/^upload-/i, "").toLowerCase();
+      const shape = r => (r.width && r.height) ? Math.max(r.width, r.height) / Math.min(r.width, r.height) : 0;
+      const all = (await pool.query(`SELECT id, hd_key, med_key, preview_key, width, height FROM photos`)).rows;
+      const twins = new Map();
+      all.forEach(r => { if (String(r.hd_key).startsWith(prefix)) twins.set(norm(r.hd_key), r); });
+      const del = [], noTwin = [], wrongShape = [];
+      all.forEach(r => {
+        if (String(r.hd_key).startsWith(prefix)) return;
+        const t = twins.get(norm(r.hd_key));
+        if (!t) noTwin.push(r);
+        else if (Math.abs(shape(r) - shape(t)) > 0.05) wrongShape.push(r);
+        else del.push({ r, t });
+      });
+      const summary = { gallery_photos: all.length, full_size_photos: twins.size, old_photos: all.length - twins.size,
+        will_remove: del.length, keep_no_twin: noTwin.length, keep_different_shape: wrongShape.length,
+        sample: del.slice(0, 4).map(x => ({ old: x.r.hd_key, full_size: x.t.hd_key })) };
+      if (!real) return res.json({ success: true, dry_run: true, ...summary });
+
+      const ids = del.map(x => x.r.id);
+      if (!ids.length) return res.json({ success: true, removed: 0, ...summary });
+      // faces of these photos
+      const { client, sdk } = rek();
+      const want = new Set(ids); let token; const faceIds = [];
+      do {
+        const out = await client.send(new sdk.ListFacesCommand({ CollectionId: cfg.collection, NextToken: token, MaxResults: 4096 }));
+        (out.Faces || []).forEach(f => { if (want.has(f.ExternalImageId)) faceIds.push(f.FaceId); });
+        token = out.NextToken;
+      } while (token);
+      for (let i = 0; i < faceIds.length; i += 4096) {
+        await client.send(new sdk.DeleteFacesCommand({ CollectionId: cfg.collection, FaceIds: faceIds.slice(i, i + 4096) }));
+      }
+      // files this site made (med/ preview/, and hd/ copies) + database rows, in batches
+      s3();
+      let fileErrors = 0;
+      for (let i = 0; i < del.length; i += 1000) {
+        const part = del.slice(i, i + 1000), keys = [];
+        part.forEach(x => { keys.push(x.r.med_key, x.r.preview_key); if (/^hd\//.test(x.r.hd_key)) keys.push(x.r.hd_key); });
+        const out = await _s3.send(new _cmds.DeleteObjectsCommand({ Bucket: cfg.bucket, Delete: { Objects: keys.map(Key => ({ Key })), Quiet: true } }));
+        fileErrors += (out.Errors || []).length;
+        await pool.query(`DELETE FROM photos WHERE id = ANY($1)`, [part.map(x => x.r.id)]);
+      }
+      res.json({ success: true, removed: ids.length, faces_removed: faceIds.length, file_errors: fileErrors, ...summary });
+    } catch (e) { console.error("clean-old error:", e); res.status(500).json({ success: false, error: "Clean-up failed: " + (e.message || "server error") }); }
+  });
+
   return { markPaid, reconcileBib };
 };
