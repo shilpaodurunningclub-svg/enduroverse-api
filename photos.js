@@ -955,15 +955,19 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const wall = d.getHours() * 60 + d.getMinutes();
       heat = sched.filter(w => w.m != null && wall >= w.m && wall < w.m + windowMin).map(w => w.key);
     }
+    // decode the big original only once; the watermarked preview is made from the 1400px copy (much less memory)
     const med = await sharp(buf).rotate().resize({ width: 1400, withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
-    const pre = await watermarkBuf(buf);
+    const pre = await watermarkBuf(med);
     const keys = { med_key: "med/" + id + ".jpg", preview_key: "preview/" + id + ".jpg" };
     s3();
     const put = (Key, Body) => _s3.send(new _cmds.PutObjectCommand({ Bucket: cfg.bucket, Key, Body, ContentType: "image/jpeg" }));
-    await Promise.all([put(keys.med_key, med), put(keys.preview_key, pre)]);
     const { client, sdk } = rek();
-    await client.send(new sdk.IndexFacesCommand({ CollectionId: cfg.collection, Image: { Bytes: med }, ExternalImageId: id, MaxFaces: 15, QualityFilter: "AUTO" }));
-    const t = await client.send(new sdk.DetectTextCommand({ Image: { Bytes: med } }));
+    // uploads, face index and text scan run at the same time (they only wait on the network)
+    const rs = await Promise.all([
+      put(keys.med_key, med), put(keys.preview_key, pre),
+      client.send(new sdk.IndexFacesCommand({ CollectionId: cfg.collection, Image: { Bytes: med }, ExternalImageId: id, MaxFaces: 15, QualityFilter: "AUTO" })),
+      client.send(new sdk.DetectTextCommand({ Image: { Bytes: med } }))]);
+    const t = rs[3];
     const bibs = [...new Set((t.TextDetections || []).filter(x => x.Type === "WORD" && x.Confidence > 85 && /^\d{3,6}$/.test(x.DetectedText)).map(x => x.DetectedText))];
     await pool.query(
       `INSERT INTO photos (id, hd_key, med_key, preview_key, taken_at, heat_keys, bibs, width, height) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -991,7 +995,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         token = r.IsTruncated ? r.NextContinuationToken : undefined;
       } while (token);
       job.total = objs.length; job.phase = "importing";
-      require("sharp").cache(false);
+      { const sh = require("sharp"); sh.cache(false); sh.concurrency(1); }
       const conc = Math.min(Math.max(parseInt(process.env.PHOTOS_IMPORT_CONCURRENCY || "3", 10) || 3, 1), 8);
       let next = 0;
       const worker = async () => {
@@ -1001,7 +1005,8 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
             const id = "s" + crypto.createHash("sha1").update(key).digest("hex").slice(0, 16);
             if ((await pool.query(`SELECT 1 FROM photos WHERE id = $1`, [id])).rowCount) { job.skipped++; continue; }
             const o = await src.send(new _cmds.GetObjectCommand({ Bucket: from, Key: key }));
-            const buf = Buffer.from(await o.Body.transformToByteArray());
+            const u8 = await o.Body.transformToByteArray();
+            const buf = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);   // no second copy in memory
             let hdKey = key;
             if (external) {   // keep our own copy of the original so HD downloads work from our bucket
               hdKey = "hd/" + id + ".jpg";
