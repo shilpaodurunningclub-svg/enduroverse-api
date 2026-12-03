@@ -100,8 +100,9 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   const clientIp = req => String(req.headers["cf-connecting-ip"] || String(req.headers["x-forwarded-for"] || "").split(",")[0] || req.ip || "").trim();
   function limited(key, max, windowMs) {
     const now = Date.now(), arr = (hits.get(key) || []).filter(t => now - t < windowMs);
+    if (arr.length >= max) { hits.set(key, arr); return true; } // blocked requests do not extend the block
     arr.push(now); hits.set(key, arr);
-    return arr.length > max;
+    return false;
   }
 
   // lazy AWS clients (so the server still boots when the SDK / keys are not set up yet)
@@ -265,7 +266,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       await ready;
       const bib = normBib((req.body || {}).bib), email = String((req.body || {}).email || "").trim().toLowerCase().slice(0, 254);
       if (!bib || !emailOk(email)) return res.status(400).json({ success: false, error: "Enter your BIB number and a valid email address." });
-      if (limited("otps|" + clientIp(req), 40, 3600000) || limited("otpe|" + email + bib, 4, 900000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again in a few minutes." });
+      if (limited("otps|" + clientIp(req), 40, 3600000) || limited("otpe|" + email + bib, 10, 900000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again in a few minutes." });
       const a = await pool.query(`SELECT name FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [bib]);
       if (!a.rowCount && !(await isPaid(bib))) return res.status(404).json({ success: false, error: "We could not find this BIB number. Please check it." });
       if (!(await emailAllowed(bib, email))) return res.status(403).json({ success: false, error: NOT_ALLOWED_MSG });
