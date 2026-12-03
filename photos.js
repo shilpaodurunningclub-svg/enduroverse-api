@@ -94,6 +94,8 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   const isAdmin = req => (req.query.password || (req.body && req.body.password)) === cfg.adminPw;
 
   const hits = new Map();
+  // Real visitor IP. Behind Render's proxy req.ip is the proxy itself, which made every participant share ONE rate-limit bucket.
+  const clientIp = req => String(req.headers["cf-connecting-ip"] || String(req.headers["x-forwarded-for"] || "").split(",")[0] || req.ip || "").trim();
   function limited(key, max, windowMs) {
     const now = Date.now(), arr = (hits.get(key) || []).filter(t => now - t < windowMs);
     arr.push(now); hits.set(key, arr);
@@ -261,7 +263,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       await ready;
       const bib = normBib((req.body || {}).bib), email = String((req.body || {}).email || "").trim().toLowerCase().slice(0, 254);
       if (!bib || !emailOk(email)) return res.status(400).json({ success: false, error: "Enter your BIB number and a valid email address." });
-      if (limited("otps|" + req.ip, 8, 3600000) || limited("otpe|" + email + bib, 4, 900000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again in a few minutes." });
+      if (limited("otps|" + clientIp(req), 40, 3600000) || limited("otpe|" + email + bib, 4, 900000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again in a few minutes." });
       const a = await pool.query(`SELECT name FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [bib]);
       if (!a.rowCount && !(await isPaid(bib))) return res.status(404).json({ success: false, error: "We could not find this BIB number. Please check it." });
       if (!(await emailAllowed(bib, email))) return res.status(403).json({ success: false, error: NOT_ALLOWED_MSG });
@@ -280,7 +282,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const bib = normBib((req.body || {}).bib), email = String((req.body || {}).email || "").trim().toLowerCase().slice(0, 254);
       const code = String((req.body || {}).code || "").replace(/\D/g, "").slice(0, 6);
       if (!bib || !emailOk(email) || code.length !== 6) return res.status(400).json({ success: false, error: "Enter the 6-digit code from your email." });
-      if (limited("otpv|" + req.ip, 30, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
+      if (limited("otpv|" + clientIp(req), 120, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
       if (!(await emailAllowed(bib, email))) return res.status(403).json({ success: false, error: NOT_ALLOWED_MSG });
       const q = await pool.query(`SELECT id, code_hash, attempts FROM photo_otps WHERE email = $1 AND bib = $2 AND expires_at > now() ORDER BY id DESC LIMIT 1`, [email, bib]);
       const o = q.rows[0];
@@ -438,7 +440,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   app.post("/api/photos/access", async (req, res) => {
     try {
       await ready;
-      if (limited("acc|" + req.ip, 30, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
+      if (limited("acc|" + clientIp(req), 30, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
       const bib = normBib((req.body || {}).bib), mobile = (req.body || {}).mobile;
       if (!bib || normPhone(mobile).length !== 10) return res.status(400).json({ success: false, error: "Enter your BIB number and the 10-digit mobile number you registered with." });
       const a = await findAthlete(bib, mobile);
@@ -456,7 +458,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     try {
       await ready;
       if (!needBucket(res)) return;
-      if (limited("srch|" + req.ip, 120, 3600000)) return res.status(429).json({ success: false, error: "Too many searches. Please try again later." });
+      if (limited("srch|" + clientIp(req), 120, 3600000)) return res.status(429).json({ success: false, error: "Too many searches. Please try again later." });
       const level = levelOf(tokenFrom(req));
       const heat = String(req.query.heat || "").slice(0, 30);
       const name = String(req.query.name || "").trim().slice(0, 80);
@@ -493,7 +495,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       if (!needBucket(res)) return;
       const ftok = tokenFrom(req);
       if (!ftok || !ftok.email) return res.status(401).json({ success: false, error: "Please verify your BIB number and email first." });
-      if (limited("face|" + req.ip, 12, 3600000)) return res.status(429).json({ success: false, error: "Too many selfie searches. Please try again in an hour." });
+      if (limited("face|" + clientIp(req), 40, 3600000)) return res.status(429).json({ success: false, error: "Too many selfie searches. Please try again in an hour." });
       const b = req.body || {};
       if (b.consent !== true) return res.status(400).json({ success: false, error: "Please tick the consent box to search with your selfie." });
       const m = String(b.image || "").match(/^data:image\/(jpeg|jpg|png);base64,(.+)$/);
@@ -801,7 +803,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   app.post("/api/photos/coupon", async (req, res) => {
     try {
       await ready;
-      if (limited("cpn|" + req.ip, 15, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
+      if (limited("cpn|" + clientIp(req), 15, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
       const tok = readToken((req.body || {}).token);
       if (!tok) return res.status(401).json({ success: false, error: "Please unlock with your BIB number first." });
       const code = normCode((req.body || {}).code);
