@@ -56,6 +56,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     await pool.query(`ALTER TABLE photo_athletes ADD COLUMN IF NOT EXISTS face_main_id TEXT`);
     await pool.query(`ALTER TABLE photo_orders ADD COLUMN IF NOT EXISTS email TEXT`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_activity (id SERIAL PRIMARY KEY, bib TEXT, email TEXT, action TEXT, detail TEXT, at TIMESTAMPTZ DEFAULT now())`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_allowed_emails (bib TEXT, email TEXT, added_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (bib, email))`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_coupon_uses (code TEXT, bib TEXT, used_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (code, bib))`);
   })().catch(e => console.error("photos schema error:", e));
 
@@ -248,6 +249,13 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   const emailOk = e => /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(e);
   const hashCode = (email, bib, code) => crypto.createHmac("sha256", cfg.tokenSecret).update(email + "|" + bib + "|" + code).digest("hex");
 
+  // Email allowlist: a BIB that has at least one allowed email can only be used with one of them. BIBs with no entries behave as before.
+  async function emailAllowed(bib, email) {
+    const r = await pool.query(`SELECT email FROM photo_allowed_emails WHERE bib = $1`, [bib]);
+    return !r.rowCount || r.rows.some(x => String(x.email).toLowerCase() === email);
+  }
+  const NOT_ALLOWED_MSG = "This email is not registered for this BIB. Please use the email you gave at registration, or write to india@deadlydozen.in with your BIB number and your new email.";
+
   app.post("/api/photos/otp/send", async (req, res) => {
     try {
       await ready;
@@ -256,6 +264,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       if (limited("otps|" + req.ip, 8, 3600000) || limited("otpe|" + email + bib, 4, 900000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again in a few minutes." });
       const a = await pool.query(`SELECT name FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [bib]);
       if (!a.rowCount && !(await isPaid(bib))) return res.status(404).json({ success: false, error: "We could not find this BIB number. Please check it." });
+      if (!(await emailAllowed(bib, email))) return res.status(403).json({ success: false, error: NOT_ALLOWED_MSG });
       const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
       await pool.query(`DELETE FROM photo_otps WHERE email = $1 AND bib = $2`, [email, bib]);
       await pool.query(`INSERT INTO photo_otps (email, bib, code_hash, expires_at) VALUES ($1,$2,$3, now() + interval '10 minutes')`, [email, bib, hashCode(email, bib, code)]);
@@ -272,6 +281,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const code = String((req.body || {}).code || "").replace(/\D/g, "").slice(0, 6);
       if (!bib || !emailOk(email) || code.length !== 6) return res.status(400).json({ success: false, error: "Enter the 6-digit code from your email." });
       if (limited("otpv|" + req.ip, 30, 3600000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again later." });
+      if (!(await emailAllowed(bib, email))) return res.status(403).json({ success: false, error: NOT_ALLOWED_MSG });
       const q = await pool.query(`SELECT id, code_hash, attempts FROM photo_otps WHERE email = $1 AND bib = $2 AND expires_at > now() ORDER BY id DESC LIMIT 1`, [email, bib]);
       const o = q.rows[0];
       if (!o || o.attempts >= 5) return res.status(400).json({ success: false, error: "This code has expired. Please request a new one." });
@@ -675,6 +685,70 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       }
       await zip.finalize();
     } catch (e) { console.error("photos zip error:", e); if (!res.headersSent) res.status(500).json({ success: false }); else res.end(); }
+  });
+
+  // ================= email allowlist (organiser) =================
+  // POST {password, rows:[{bib,email}], replace?:true}  -> load/add allowed emails. replace=true clears the list first.
+  app.post("/api/photos/admin/allowlist", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {}, rows = Array.isArray(b.rows) ? b.rows : [];
+      const clean = [], bad = [];
+      for (const r of rows) {
+        const bib = normBib(r && r.bib), email = String((r && r.email) || "").trim().toLowerCase().slice(0, 254);
+        if (bib && emailOk(email)) clean.push([bib, email]); else bad.push(String((r && r.bib) || "?"));
+      }
+      if (b.replace) await pool.query(`DELETE FROM photo_allowed_emails`);
+      for (const [bib, email] of clean) await pool.query(`INSERT INTO photo_allowed_emails (bib, email) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [bib, email]);
+      const c = await pool.query(`SELECT count(*)::int AS rows, count(DISTINCT bib)::int AS bibs FROM photo_allowed_emails`);
+      res.json({ success: true, added: clean.length, skipped_bad: bad, total_rows: c.rows[0].rows, total_bibs: c.rows[0].bibs });
+    } catch (e) { console.error("allowlist error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
+
+  // GET ?password=&bib=070002 -> allowed emails for one BIB (no bib: counts only)
+  app.get("/api/photos/admin/allowlist", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const bib = normBib(req.query.bib);
+      if (!bib) { const c = await pool.query(`SELECT count(*)::int AS rows, count(DISTINCT bib)::int AS bibs FROM photo_allowed_emails`); return res.json({ success: true, total_rows: c.rows[0].rows, total_bibs: c.rows[0].bibs }); }
+      const q = await pool.query(`SELECT email FROM photo_allowed_emails WHERE bib = $1 ORDER BY added_at`, [bib]);
+      res.json({ success: true, bib, emails: q.rows.map(x => x.email), restricted: q.rowCount > 0 });
+    } catch (e) { console.error("allowlist get error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
+
+  // POST {password, bib, old_email?, new_email}
+  //  - with old_email: replaces it by new_email (allowlist, and the verified athlete entry keeps its face + photos)
+  //  - without old_email: adds new_email as an extra allowed email for the BIB
+  //  - {bib, remove_email}: removes an allowed email
+  app.post("/api/photos/admin/allowlist/change", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {}, bib = normBib(b.bib);
+      const low = v => String(v || "").trim().toLowerCase().slice(0, 254);
+      const oldE = low(b.old_email), newE = low(b.new_email), rem = low(b.remove_email);
+      if (!bib) return res.status(400).json({ success: false, error: "Enter a BIB." });
+      if (rem) {
+        const d = await pool.query(`DELETE FROM photo_allowed_emails WHERE bib = $1 AND lower(email) = $2`, [bib, rem]);
+        return res.json({ success: true, removed: d.rowCount });
+      }
+      if (!emailOk(newE)) return res.status(400).json({ success: false, error: "Enter a valid new email." });
+      if (oldE) await pool.query(`DELETE FROM photo_allowed_emails WHERE bib = $1 AND lower(email) = $2`, [bib, oldE]);
+      await pool.query(`INSERT INTO photo_allowed_emails (bib, email) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [bib, newE]);
+      let moved = 0;
+      if (oldE && oldE !== newE) {
+        const has = await pool.query(`SELECT 1 FROM photo_athletes WHERE bib = $1 AND lower(email) = $2`, [bib, newE]);
+        if (!has.rowCount) {
+          const u = await pool.query(`UPDATE photo_athletes SET email = $3 WHERE bib = $1 AND lower(email) = $2`, [bib, oldE, newE]);
+          moved = u.rowCount;
+          await pool.query(`UPDATE photo_activity SET email = $3 WHERE bib = $1 AND lower(email) = $2`, [bib, oldE, newE]);
+        }
+      }
+      const q = await pool.query(`SELECT email FROM photo_allowed_emails WHERE bib = $1 ORDER BY added_at`, [bib]);
+      res.json({ success: true, bib, emails: q.rows.map(x => x.email), athlete_entry_moved: moved });
+    } catch (e) { console.error("allowlist change error:", e); res.status(500).json({ success: false, error: "Server error." }); }
   });
 
   // ================= organiser API (used by tools/photo-ingest and the admin curl commands) =================
