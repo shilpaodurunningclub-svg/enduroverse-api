@@ -270,7 +270,8 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       if (!bib || !emailOk(email)) return res.status(400).json({ success: false, error: "Enter your BIB number and a valid email address." });
       if (limited("otps|" + clientIp(req), 40, 3600000) || limited("otpe|" + email + bib, 10, 900000)) return res.status(429).json({ success: false, error: "Too many attempts. Please try again in a few minutes." });
       const a = await pool.query(`SELECT name FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [bib]);
-      if (!a.rowCount && !(await isPaid(bib))) return res.status(404).json({ success: false, error: "We could not find this BIB number. Please check it." });
+      // a BIB the organiser added to the allowed-email list can log in even if it is missing from the race list
+      if (!a.rowCount && !(await isPaid(bib)) && !(await pool.query(`SELECT 1 FROM photo_allowed_emails WHERE bib = $1 LIMIT 1`, [bib])).rowCount) return res.status(404).json({ success: false, error: "We could not find this BIB number. Please check it." });
       if (!(await emailAllowed(bib, email))) return res.status(403).json({ success: false, error: NOT_ALLOWED_MSG });
       const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
       await pool.query(`DELETE FROM photo_otps WHERE email = $1 AND bib = $2`, [email, bib]);
