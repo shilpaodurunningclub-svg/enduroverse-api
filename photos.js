@@ -257,7 +257,9 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   // Email allowlist: a BIB that has at least one allowed email can only be used with one of them. BIBs with no entries behave as before.
   async function emailAllowed(bib, email) {
     const r = await pool.query(`SELECT email FROM photo_allowed_emails WHERE bib = $1`, [bib]);
-    return !r.rowCount || r.rows.some(x => String(x.email).toLowerCase() === email);
+    // Gmail ignores dots and +tags, so deepti.trivedi71@gmail.com and deeptitrivedi71@gmail.com are the same mailbox.
+    const canon = e => { e = String(e || "").toLowerCase(); const [u, d] = e.split("@"); return (d === "gmail.com" || d === "googlemail.com") ? u.split("+")[0].replace(/\./g, "") + "@gmail.com" : e; };
+    return !r.rowCount || r.rows.some(x => canon(x.email) === canon(email));
   }
   const NOT_ALLOWED_MSG = "This email is not registered for this BIB. Please use the email you gave at registration, or write to india@deadlydozen.in with your BIB number and your new email.";
 
