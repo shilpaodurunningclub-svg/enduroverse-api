@@ -338,7 +338,9 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         const ord = await pool.query(`SELECT status, amount FROM photo_orders WHERE bib = $1`, [b]);
         const cp = await pool.query(`SELECT code, used_count, max_uses, active FROM photo_coupons WHERE bib = $1`, [b]).catch(() => ({ rows: [] }));
         const ph = await pool.query(`SELECT count(*)::int AS n FROM photos WHERE $1 = ANY(bibs)`, [b]);
+        const fb = await pool.query(`SELECT detail, to_char(at AT TIME ZONE 'Asia/Kolkata','DD Mon HH24:MI') AS at FROM photo_activity WHERE bib = $1 AND action = 'face_rejected' ORDER BY id DESC LIMIT 1`, [b]).catch(() => ({ rows: [] }));
         out.push({ bib: b, in_race_list: !!nm, name: nm ? nm.name : "", paid: !!paid.rowCount, paid_source: paid.rows[0] ? paid.rows[0].source : "",
+          last_face_block: fb.rows[0] ? fb.rows[0].detail + " (" + fb.rows[0].at + " IST)" : "",
           emails: ath.rows, orders: ord.rows, coupons: cp.rows, photos_tagged: ph.rows[0].n });
       }
       const byEmail = await pool.query(`SELECT bib, email, verified_at, (face_id IS NOT NULL) AS face_registered FROM photo_athletes WHERE lower(email) LIKE $1 ORDER BY verified_at DESC LIMIT 15`, [like]);
@@ -551,7 +553,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         if (ath.rows[0].face_id) {
           if (!owners.includes(ftok.bib)) { logAct(ftok, "face_rejected", "does not match registered face"); return res.status(403).json({ success: false, error: "This selfie does not match the face registered for this BIB number." }); }
         } else {
-          if (owners.some(o => o !== ftok.bib)) { logAct(ftok, "face_rejected", "face already registered to another BIB"); return res.status(409).json({ success: false, error: "This face is already registered to another BIB number. Please contact india@deadlydozen.in." }); }
+          if (owners.some(o => o !== ftok.bib)) { logAct(ftok, "face_rejected", "face already registered to BIB " + [...new Set(owners.filter(o => o !== ftok.bib))].join(", ")); return res.status(409).json({ success: false, error: "This face is already registered to another BIB number. Please contact india@deadlydozen.in." }); }
           if (!owners.includes(ftok.bib)) {
             const idx = await client.send(new sdk.IndexFacesCommand({ CollectionId: athColl(), Image: { Bytes: bytes }, ExternalImageId: ftok.bib, MaxFaces: 1, QualityFilter: "AUTO" }));
             const rec = idx.FaceRecords && idx.FaceRecords[0];
