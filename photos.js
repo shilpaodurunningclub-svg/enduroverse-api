@@ -133,7 +133,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   async function reconcileBib(bib) {
     if (!rzp.keyId || !rzp.secret) return;
     const { rows } = await pool.query(
-      `SELECT order_id FROM photo_orders WHERE bib = $1 AND status <> 'paid' AND created_at > now() - interval '3 days'`, [bib]);
+      `SELECT order_id FROM photo_orders WHERE bib = $1 AND status NOT IN ('paid','void') AND created_at > now() - interval '3 days'`, [bib]);
     const auth = Buffer.from(rzp.keyId + ":" + rzp.secret).toString("base64");
     for (const o of rows) {
       try {
@@ -149,7 +149,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   async function markPaid(orderId, paymentId, paidPaise) {
     const up = await pool.query(
       `UPDATE photo_orders SET status = 'paid', payment_id = $1, paid_at = now()
-       WHERE order_id = $2 AND status <> 'paid' AND ($3::int IS NULL OR amount = $3::int) RETURNING bib`,
+       WHERE order_id = $2 AND status NOT IN ('paid','void') AND ($3::int IS NULL OR amount = $3::int) RETURNING bib`,
       [paymentId, orderId, paidPaise == null ? null : paidPaise]);
     if (up.rowCount) console.log("photo order paid for BIB " + up.rows[0].bib + " (" + paymentId + ")");
     return up.rowCount > 0;
@@ -1128,6 +1128,22 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       await pool.query(`DELETE FROM photos WHERE id = ANY($1)`, [ids]);
       res.json({ success: true, deleted: ids.length, file_errors: objectErrors });
     } catch (e) { console.error("photos delete error:", e); res.status(500).json({ success: false, error: "Delete failed: " + (e.message || "server error") }); }
+  });
+
+  // ================= cancel a paid order, e.g. a test payment (organiser) =================
+  // Without confirm:"VOID" it only lists the BIB's paid orders. The order stays in the table with status "void" (never marked paid again).
+  app.post("/api/photos/admin/order/void", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {};
+      const bib = normBib(b.bib);
+      if (!bib) return res.status(400).json({ success: false, error: "Enter a BIB." });
+      const rows = (await pool.query(`SELECT order_id, amount, paid_at FROM photo_orders WHERE bib = $1 AND status = 'paid' ORDER BY created_at`, [bib])).rows;
+      if (b.confirm !== "VOID") return res.json({ success: true, dry_run: true, bib, paid_orders: rows });
+      const up = await pool.query(`UPDATE photo_orders SET status = 'void' WHERE bib = $1 AND status = 'paid'`, [bib]);
+      res.json({ success: true, bib, voided: up.rowCount, in_paid_list: !!(await pool.query(`SELECT 1 FROM photo_paid_bibs WHERE bib = $1`, [bib])).rowCount });
+    } catch (e) { console.error("order void error:", e); res.status(500).json({ success: false, error: "Could not cancel the order." }); }
   });
 
   // ================= remove old small photos that now have a full-size twin (organiser) =================
