@@ -57,6 +57,8 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     await pool.query(`ALTER TABLE photo_orders ADD COLUMN IF NOT EXISTS email TEXT`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_activity (id SERIAL PRIMARY KEY, bib TEXT, email TEXT, action TEXT, detail TEXT, at TIMESTAMPTZ DEFAULT now())`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_allowed_emails (bib TEXT, email TEXT, added_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (bib, email))`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_visits (day DATE PRIMARY KEY, views INT DEFAULT 0, visitors INT DEFAULT 0)`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_visitors (day DATE, h TEXT, PRIMARY KEY (day, h))`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_coupon_uses (code TEXT, bib TEXT, used_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (code, bib))`);
   })().catch(e => console.error("photos schema error:", e));
 
@@ -427,6 +429,25 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   });
 
   // ================= public API =================
+  // page-visit counter: the photos page calls this once per page load. Counts views and unique visitors per day (India time); stores only a one-way hash.
+  app.post("/api/photos/visit", async (req, res) => {
+    try {
+      await ready;
+      if (limited("visit|" + clientIp(req), 60, 3600000)) return res.json({ success: true });
+      const day = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+      const h = crypto.createHmac("sha256", cfg.tokenSecret).update(clientIp(req) + "|" + String(req.headers["user-agent"] || "") + "|" + day).digest("hex").slice(0, 24);
+      const ins = await pool.query(`INSERT INTO photo_visitors (day, h) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [day, h]);
+      await pool.query(`INSERT INTO photo_visits (day, views, visitors) VALUES ($1,1,$2) ON CONFLICT (day) DO UPDATE SET views = photo_visits.views + 1, visitors = photo_visits.visitors + $2`, [day, ins.rowCount]);
+      res.json({ success: true });
+    } catch (e) { res.json({ success: true }); }
+  });
+  app.get("/api/photos/admin/visits", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    await ready;
+    const q = await pool.query(`SELECT to_char(day,'YYYY-MM-DD') AS day, views, visitors FROM photo_visits ORDER BY day DESC LIMIT 60`);
+    res.json({ success: true, total_views: q.rows.reduce((a, r) => a + r.views, 0), total_visitor_days: q.rows.reduce((a, r) => a + r.visitors, 0), days: q.rows });
+  });
+
   app.get("/api/photos/config", async (req, res) => {
     try {
       await heatLabels();
