@@ -335,12 +335,13 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       for (const b of bibs.slice(0, 15)) {
         const nm = race.rows.find(r => r.bib === b);
         const paid = await pool.query(`SELECT source FROM photo_paid_bibs WHERE bib = $1`, [b]);
+        const bought = paid.rowCount ? null : await isPaid(b);
         const ath = await pool.query(`SELECT email, verified_at, (face_id IS NOT NULL) AS face_registered FROM photo_athletes WHERE bib = $1 ORDER BY verified_at DESC`, [b]);
         const ord = await pool.query(`SELECT status, amount FROM photo_orders WHERE bib = $1`, [b]);
         const cp = await pool.query(`SELECT code, used_count, max_uses, active FROM photo_coupons WHERE bib = $1`, [b]).catch(() => ({ rows: [] }));
         const ph = await pool.query(`SELECT count(*)::int AS n FROM photos WHERE $1 = ANY(bibs)`, [b]);
         const fb = await pool.query(`SELECT detail, to_char(at AT TIME ZONE 'Asia/Kolkata','DD Mon HH24:MI') AS at FROM photo_activity WHERE bib = $1 AND action = 'face_rejected' ORDER BY id DESC LIMIT 1`, [b]).catch(() => ({ rows: [] }));
-        out.push({ bib: b, in_race_list: !!nm, name: nm ? nm.name : "", paid: !!paid.rowCount, paid_source: paid.rows[0] ? paid.rows[0].source : "",
+        out.push({ bib: b, in_race_list: !!nm, name: nm ? nm.name : "", paid: !!paid.rowCount || !!bought, paid_source: paid.rows[0] ? paid.rows[0].source : (bought ? "paid on site" : ""),
           last_face_block: fb.rows[0] ? fb.rows[0].detail + " (" + fb.rows[0].at + " IST)" : "",
           emails: ath.rows, orders: ord.rows, coupons: cp.rows, photos_tagged: ph.rows[0].n });
       }
