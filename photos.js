@@ -48,6 +48,11 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     await pool.query(`ALTER TABLE photo_orders ADD COLUMN IF NOT EXISTS pick_ids TEXT`);
     await pool.query(`ALTER TABLE photo_orders ADD COLUMN IF NOT EXISTS credits INT`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_picks (bib TEXT, photo_id TEXT, order_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (bib, photo_id))`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_grants (bib TEXT PRIMARY KEY, allowance INT NOT NULL DEFAULT 25, grp TEXT, name TEXT, created_at TIMESTAMPTZ DEFAULT now())`);
+    await pool.query(`ALTER TABLE photo_grants ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ`);
+    await pool.query(`ALTER TABLE photo_grants ADD COLUMN IF NOT EXISTS email TEXT`);
+    await pool.query(`ALTER TABLE photo_grants ADD COLUMN IF NOT EXISTS invited_at TIMESTAMPTZ`);
+    await pool.query(`ALTER TABLE photo_grants ADD COLUMN IF NOT EXISTS invite_error TEXT`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_coupons (
       code TEXT PRIMARY KEY, max_uses INT DEFAULT 1, used_count INT DEFAULT 0, expires_at TIMESTAMPTZ,
       note TEXT, active BOOLEAN DEFAULT true, created_at TIMESTAMPTZ DEFAULT now())`);
@@ -154,11 +159,19 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     return { cost: cost[n], size: size[n] };
   }
   // photo credits left = photos covered by packs the BIB paid for, minus photos already chosen
+  async function grantOf(bib) {
+    if (!bib) return null;
+    const g = await pool.query(`SELECT allowance, used_at IS NOT NULL AS finished FROM photo_grants WHERE bib = $1`, [bib]);
+    return g.rowCount ? { allowance: g.rows[0].allowance, finished: g.rows[0].finished } : null;
+  }
+  // photos still available to unlock without paying: free allowance (one shot, until finished) + any paid pack credit left
   async function creditsOf(bib) {
     if (!bib) return 0;
     const a = await pool.query(`SELECT coalesce(sum(credits),0)::int AS c FROM photo_orders WHERE bib = $1 AND status = 'paid' AND kind = 'pack'`, [bib]);
-    const b = await pool.query(`SELECT count(*)::int AS n FROM photo_picks WHERE bib = $1`, [bib]);
-    return Math.max(a.rows[0].c - b.rows[0].n, 0);
+    const b = await pool.query(`SELECT count(*) FILTER (WHERE order_id = 'grant')::int AS g, count(*) FILTER (WHERE order_id IS DISTINCT FROM 'grant')::int AS o FROM photo_picks WHERE bib = $1`, [bib]);
+    const gr = await grantOf(bib);
+    const freeLeft = gr && !gr.finished ? Math.max(gr.allowance - b.rows[0].g, 0) : 0;
+    return Math.max(a.rows[0].c - b.rows[0].o, 0) + freeLeft;
   }
   async function picksOf(bib) {
     if (!bib) return new Set();
@@ -294,6 +307,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     const html = `<div style="font-family:Arial,sans-serif;max-width:480px"><h2>Deadly Dozen India – Race Photos</h2><p>Your verification code is</p><p style="font-size:32px;letter-spacing:6px;font-weight:bold">${code}</p><p>It is valid for 10 minutes. If you did not ask for it, you can ignore this email.</p></div>`;
     await sendMailRaw(to, subject, html);
   }
+  const pageUrl = () => process.env.PHOTOS_PAGE_URL || "https://headless-qicjditfepb-shilpaodurunningcl-1412.wix-site-host.com/photos.html";
   // Payment confirmation, sent once when an order is first marked paid (verify, webhook or reconcile). Never blocks or fails the payment.
   async function sendPaymentMail(o, orderId, paymentId) {
     try {
@@ -301,7 +315,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const n = String(o.pick_ids || "").split(",").filter(Boolean).length;
       const what = o.kind === "pack" ? (n + " race photo" + (n > 1 ? "s" : "") + " (HD, no watermark)") : "all your race photos (HD, no watermark, with ZIP download)";
       const rs = "Rs " + (o.amount / 100).toLocaleString("en-IN");
-      const link = process.env.PHOTOS_PAGE_URL || "https://headless-qicjditfepb-shilpaodurunningcl-1412.wix-site-host.com/photos";
+      const link = pageUrl();
       const html = `<div style="font-family:Arial,sans-serif;max-width:520px"><h2>Deadly Dozen India – Race Photos</h2><p><b>Payment received. Thank you!</b></p>
 <table style="border-collapse:collapse;font-size:15px"><tr><td style="padding:4px 14px 4px 0;color:#666">BIB</td><td><b>${o.bib}</b></td></tr><tr><td style="padding:4px 14px 4px 0;color:#666">Unlocked</td><td>${what}</td></tr><tr><td style="padding:4px 14px 4px 0;color:#666">Amount paid</td><td>${rs}</td></tr><tr><td style="padding:4px 14px 4px 0;color:#666">Payment ID</td><td>${paymentId || ""}</td></tr><tr><td style="padding:4px 14px 4px 0;color:#666">Order ID</td><td>${orderId}</td></tr></table>
 <p>Open your gallery, sign in with your BIB and this email, and tap the HD button on your photos:</p><p><a href="${link}" style="background:#e0392c;color:#fff;padding:10px 18px;text-decoration:none;border-radius:6px;display:inline-block">Open my photos</a></p>
@@ -362,7 +376,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const source = await isPaid(bib), lvl = source ? "paid" : "preview";
       const n = await pool.query(`SELECT name FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [bib]);
       const hf = await pool.query(`SELECT face_main_id FROM photo_athletes WHERE bib = $1 AND email = $2`, [bib, email]);
-      res.json({ success: true, token: signToken({ bib, email, lvl }), level: lvl, source, name: n.rows[0] ? n.rows[0].name : "", bib, price: cfg.price, has_face: !!(hf.rows[0] && hf.rows[0].face_main_id) });
+      res.json({ success: true, token: signToken({ bib, email, lvl }), level: lvl, source, name: n.rows[0] ? n.rows[0].name : "", bib, price: cfg.price, has_face: !!(hf.rows[0] && hf.rows[0].face_main_id), grant: !!(await grantOf(bib)) });
     } catch (e) { console.error("otp verify error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
   });
 
@@ -400,7 +414,8 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         const ph = await pool.query(`SELECT count(*)::int AS n FROM photos WHERE $1 = ANY(bibs)`, [b]);
         const pk = await pool.query(`SELECT count(*)::int AS n FROM photo_picks WHERE bib = $1`, [b]).catch(() => ({ rows: [{ n: 0 }] }));
         const fb = await pool.query(`SELECT detail, to_char(at AT TIME ZONE 'Asia/Kolkata','DD Mon HH24:MI') AS at FROM photo_activity WHERE bib = $1 AND action = 'face_rejected' ORDER BY id DESC LIMIT 1`, [b]).catch(() => ({ rows: [] }));
-        out.push({ bib: b, in_race_list: !!nm, name: nm ? nm.name : "", paid: !!paid.rowCount || !!bought, paid_source: paid.rows[0] ? paid.rows[0].source : (bought ? "paid on site" : ""),
+        const gr = await pool.query(`SELECT allowance, grp, name, (SELECT count(*)::int FROM photo_picks p WHERE p.bib = g.bib AND p.order_id = 'grant') AS used FROM photo_grants g WHERE bib = $1`, [b]).catch(() => ({ rows: [] }));
+        out.push({ bib: b, in_race_list: !!nm, name: nm ? nm.name : (gr.rows[0] ? gr.rows[0].name : ""), free_allowance: gr.rows[0] ? gr.rows[0].allowance : 0, free_used: gr.rows[0] ? gr.rows[0].used : 0, group: gr.rows[0] ? gr.rows[0].grp : "", paid: !!paid.rowCount || !!bought, paid_source: paid.rows[0] ? paid.rows[0].source : (bought ? "paid on site" : ""),
           photos_bought: pk.rows[0].n,
           last_face_block: fb.rows[0] ? fb.rows[0].detail + " (" + fb.rows[0].at + " IST)" : "",
           emails: ath.rows, orders: ord.rows, coupons: cp.rows, photos_tagged: ph.rows[0].n });
@@ -658,7 +673,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const list = [...ids.keys()].slice(0, MAX_RESULTS);
       const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [list]);
       logAct(ftok, "face_search", q.rowCount + " photos");
-      res.json({ success: true, mode: "face", total: q.rowCount, level, credits: await creditsOf(ftok.bib), photos: await shape(q.rows, level, await picksOf(ftok.bib)) });
+      res.json({ success: true, mode: "face", total: q.rowCount, level, credits: await creditsOf(ftok.bib), grant: await grantOf(ftok.bib), photos: await shape(q.rows, level, await picksOf(ftok.bib)) });
     } catch (e) { console.error("face search error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
   });
 
@@ -684,7 +699,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. More photos are being added – please check again later." });
       const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [[...ids].slice(0, MAX_RESULTS)]);
       logAct(tok, "my_photos", q.rowCount + " photos");
-      res.json({ success: true, mode: "face", total: q.rowCount, level, credits: await creditsOf(tok.bib), photos: await shape(q.rows, level, await picksOf(tok.bib)) });
+      res.json({ success: true, mode: "face", total: q.rowCount, level, credits: await creditsOf(tok.bib), grant: await grantOf(tok.bib), photos: await shape(q.rows, level, await picksOf(tok.bib)) });
     } catch (e) { console.error("my photos error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
   });
 
@@ -699,7 +714,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const { limit, offset } = pageOf(req);
       const q = await pool.query(`SELECT *, count(*) OVER() AS total FROM photos WHERE bibs && ARRAY[$1]::text[] ORDER BY taken_at LIMIT $2 OFFSET $3`, [String(tok.bib).toUpperCase(), limit, offset]);
       const level = levelOf(tok);
-      res.json({ success: true, mode: "bib", total: q.rows.length ? +q.rows[0].total : 0, level, credits: await creditsOf(tok.bib), photos: await shape(q.rows, level, await picksOf(tok.bib)) });
+      res.json({ success: true, mode: "bib", total: q.rows.length ? +q.rows[0].total : 0, level, credits: await creditsOf(tok.bib), grant: await grantOf(tok.bib), photos: await shape(q.rows, level, await picksOf(tok.bib)) });
     } catch (e) { console.error("photos mine error:", e); res.status(500).json({ success: false, error: "Server error." }); }
   });
 
@@ -707,10 +722,30 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   app.post("/api/photos/pay/order", async (req, res) => {
     try {
       await ready;
-      if (!rzp.keyId || !rzp.secret) return res.status(503).json({ success: false, error: "payments_not_configured" });
       const tok = readToken((req.body || {}).token);
       if (!tok) return res.status(401).json({ success: false, error: "Please unlock with your BIB number first." });
       if (await isPaid(tok.bib)) return res.status(409).json({ success: false, error: "This BIB already has full HD access." });
+      // free photos (complimentary allowance): choose up to what is left, no payment
+      {
+        const b0 = req.body || {}, w0 = Array.isArray(b0.ids) ? [...new Set(b0.ids.map(x => String(x).slice(0, 64)).filter(Boolean))] : [];
+        if (w0.length && !parseInt(b0.pack, 10)) {
+          const left = await creditsOf(tok.bib);
+          if (left > 0) {
+            if (w0.length !== left) return res.status(400).json({ success: false, error: "Please choose exactly " + left + " photo" + (left > 1 ? "s" : "") + " (you have chosen " + w0.length + ")." });
+            const have0 = await picksOf(tok.bib), ids0 = w0.filter(i => !have0.has(i));
+            if (ids0.length !== w0.length) return res.status(400).json({ success: false, error: "You already own some of these photos. Please choose others." });
+            const ex0 = await pool.query(`SELECT id FROM photos WHERE id = ANY($1)`, [ids0]);
+            if (ex0.rowCount !== ids0.length) return res.status(400).json({ success: false, error: "Some selected photos were not found." });
+            for (const id of ids0) await pool.query(`INSERT INTO photo_picks (bib, photo_id, order_id) VALUES ($1,$2,'grant') ON CONFLICT DO NOTHING`, [tok.bib, id]);
+            // one shot: choosing is finished for good (an admin can reopen it)
+            await pool.query(`UPDATE photo_grants SET used_at = now() WHERE bib = $1`, [tok.bib]);
+            logAct(tok, "free_photos", ids0.length + " photos");
+            return res.json({ success: true, redeemed: ids0.length, credits: 0, finished: true });
+          }
+        }
+        if (await grantOf(tok.bib)) return res.status(403).json({ success: false, error: "Your access includes free photos only. Your selection is complete." });
+      }
+      if (!rzp.keyId || !rzp.secret) return res.status(503).json({ success: false, error: "payments_not_configured" });
       if (limited("ord|" + tok.bib, 30, 3600000)) return res.status(429).json({ success: false, error: "Too many payment attempts. Please try again in a while." });
       // body.pack = 5 or 10 plus body.ids = exactly that many photos -> separate pack purchase. No pack -> the full bundle.
       let kind = "bundle", pickIds = null, amountPaise = cfg.price * 100, packSize = 0;
@@ -786,6 +821,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const tok = tokenFrom(req);
       if (!tok) return res.status(403).json({ success: false, error: "Downloads are available after payment." });
       let ids = String(req.query.ids || "").split(",").map(s => s.trim()).filter(Boolean).slice(0, MAX_RESULTS);
+      if (tok.lvl !== "paid" && limited("zip|" + tok.bib, 6, 86400000)) return res.status(429).json({ success: false, error: "ZIP download limit reached for today. You can still download photos one by one, or try the ZIP again tomorrow." });
       if (tok.lvl !== "paid") { const own = await picksOf(tok.bib); ids = ids.filter(i => own.has(i)); if (!ids.length) return res.status(403).json({ success: false, error: "Downloads are available after payment." }); }
       if (!ids.length) return res.status(400).json({ success: false, error: "No photos selected." });
       const q = await pool.query(`SELECT id, hd_key FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [ids]);
@@ -835,6 +871,131 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const q = await pool.query(`SELECT email FROM photo_allowed_emails WHERE bib = $1 ORDER BY added_at`, [bib]);
       res.json({ success: true, bib, emails: q.rows.map(x => x.email), restricted: q.rowCount > 0 });
     } catch (e) { console.error("allowlist get error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
+
+  // ---------- complimentary photos (volunteers, judges, supporters) ----------
+  // POST {password, allowance?:25, dry_run?, rows:[{name,email,group,bib?}]}  rows without a bib get VOL001 / JDG001 / SUP001 / GST001 ...
+  app.post("/api/photos/admin/grants", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {}, rows = Array.isArray(b.rows) ? b.rows.slice(0, 500) : [];
+      const allowance = Math.min(Math.max(parseInt(b.allowance, 10) || 25, 1), 200);
+      const PREFIX = g => /judge/i.test(g) ? "JDG" : /volunteer/i.test(g) ? "VOL" : /support|sponsor/i.test(g) ? "SUP" : "GST";
+      const out = [], bad = [], next = {};
+      for (const r of rows) {
+        const email = String((r && r.email) || "").trim().toLowerCase().slice(0, 254), name = String((r && r.name) || "").trim().slice(0, 80), grp = String((r && r.group) || "").trim().toLowerCase().slice(0, 30);
+        if (!emailOk(email)) { bad.push(name || email || "?"); continue; }
+        let bib = normBib(r && r.bib), source = bib ? "given" : "new";
+        if (!bib) {
+          const ex = await pool.query(`SELECT g.bib FROM photo_grants g JOIN photo_allowed_emails a ON a.bib = g.bib WHERE a.email = $1 AND g.bib ~ '^(JDG|VOL|SUP|GST)[0-9]+$' LIMIT 1`, [email]);
+          if (ex.rowCount) { bib = ex.rows[0].bib; source = "existing"; }
+          else {
+            const pre = PREFIX(grp);
+            if (next[pre] === undefined) { const m = await pool.query(`SELECT coalesce(max(substring(bib from 4)::int),0)::int AS n FROM photo_grants WHERE bib ~ $1`, ["^" + pre + "[0-9]+$"]); next[pre] = m.rows[0].n; }
+            next[pre]++; bib = pre + String(next[pre]).padStart(3, "0");
+          }
+        }
+        out.push({ name, email, group: grp, bib, source });
+        if (b.dry_run) continue;
+        await pool.query(`INSERT INTO photo_allowed_emails (bib, email) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [bib, email]);
+        await pool.query(`INSERT INTO photo_grants (bib, allowance, grp, name, email) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (bib) DO UPDATE SET allowance = EXCLUDED.allowance, grp = coalesce(nullif(EXCLUDED.grp,''), photo_grants.grp), name = coalesce(nullif(EXCLUDED.name,''), photo_grants.name), email = EXCLUDED.email`, [bib, allowance, grp, name, email]);
+      }
+      res.json({ success: true, dry_run: !!b.dry_run, allowance, loaded: out.length, skipped_bad: bad, rows: out });
+    } catch (e) { console.error("grants error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
+  app.get("/api/photos/admin/grants", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const q = await pool.query(`SELECT g.bib, g.name, g.grp, g.allowance,
+        (SELECT count(*)::int FROM photo_picks p WHERE p.bib = g.bib AND p.order_id = 'grant') AS used, (g.used_at IS NOT NULL) AS finished, g.email AS invite_email, g.invited_at, g.invite_error,
+        (SELECT string_agg(email, ', ') FROM photo_allowed_emails a WHERE a.bib = g.bib) AS emails,
+        (SELECT bool_or(verified_at IS NOT NULL) FROM photo_athletes t WHERE t.bib = g.bib) AS logged_in,
+        (SELECT bool_or(face_main_id IS NOT NULL) FROM photo_athletes t WHERE t.bib = g.bib) AS face
+        FROM photo_grants g ORDER BY g.grp, g.bib`);
+      res.json({ success: true, total: q.rowCount, photos_used: q.rows.reduce((a, r) => a + r.used, 0), rows: q.rows });
+    } catch (e) { console.error("grants list error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
+  // POST {password, bib} -> lets the person choose again (clears "finished"); photos already unlocked stay
+  app.post("/api/photos/admin/grants/reopen", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const bib = normBib((req.body || {}).bib);
+      const d = await pool.query(`UPDATE photo_grants SET used_at = NULL WHERE bib = $1`, [bib]);
+      res.json({ success: true, bib, reopened: d.rowCount });
+    } catch (e) { console.error("grants reopen error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
+  const escH = x => String(x == null ? "" : x).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  function inviteMail(g) {
+    const role = /judge/i.test(g.grp || "") ? "judge" : /volunteer/i.test(g.grp || "") ? "volunteer" : /support|sponsor/i.test(g.grp || "") ? "supporter" : "guest";
+    const name = escH((g.name || "").trim().split(/\s+/)[0] || "there"), n = g.allowance || 25, link = escH(pageUrl());
+    const subject = "Your free Deadly Dozen India race photos";
+    const html = `<div style="font-family:Arial,sans-serif;max-width:560px;font-size:15px;line-height:1.5;color:#222">
+<p>Hi ${name},</p>
+<p>Thank you for being part of Deadly Dozen India as a ${role}. As a thank-you, you can choose <b>${n} race photos for free</b>, in full HD with no watermark.</p>
+<p><b>How to get them</b></p>
+<ol>
+<li>Open the photos page: <a href="${link}">${link}</a></li>
+<li>Enter your ID <b>${escH(g.bib)}</b> and this email address (<b>${escH(g.email)}</b>). We'll send you a 6-digit code.</li>
+<li>Take a one-time selfie so we can find the photos you appear in.</li>
+<li>Choose <b>exactly ${n} photos</b> and press <b>Finish</b>. You can do this only once, so choose carefully.</li>
+<li>Download your photos one by one, or all together as a ZIP.</li>
+</ol>
+<p><b>Important information</b></p>
+<ul>
+<li>Photos will be available until <b>31 January 2027</b>. Please download your favourite moments before the deadline.</li>
+<li>If we find fewer than ${n} photos of you, write to us and we'll unlock them for you.</li>
+</ul>
+<p>Thank you again,<br>Deadly Dozen India Team</p></div>`;
+    return { subject, html };
+  }
+  // POST {password, mode:"preview"|"test"|"pending"|"all"|"bibs", bibs?:[..], test_to?}
+  app.post("/api/photos/admin/grants/invite", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {}, mode = String(b.mode || "preview");
+      let where = "email IS NOT NULL", args = [];
+      if (mode === "pending") where += " AND invited_at IS NULL";
+      if (mode === "bibs") { where += " AND bib = ANY($1)"; args = [(Array.isArray(b.bibs) ? b.bibs : []).map(normBib).filter(Boolean)]; }
+      const q = await pool.query(`SELECT bib, name, grp, allowance, email FROM photo_grants WHERE ${where} ORDER BY grp, bib LIMIT 100`, args);
+      if (!q.rowCount) return res.json({ success: true, mode, sent: 0, failed: 0, rows: [], message: "Nobody to send to." });
+      if (mode === "preview") { const m = inviteMail(q.rows[0]); return res.json({ success: true, mode, subject: m.subject, html: m.html, example_for: q.rows[0].bib, will_send_to: q.rowCount }); }
+      if (mode === "test") {
+        const to = String(b.test_to || "").trim().toLowerCase();
+        if (!emailOk(to)) return res.status(400).json({ success: false, error: "Enter a valid email to send the test to." });
+        const m = inviteMail(q.rows[0]);
+        await sendMailRaw(to, "[TEST] " + m.subject, m.html);
+        return res.json({ success: true, mode, sent: 1, failed: 0, to });
+      }
+      const out = []; let sent = 0, failed = 0;
+      for (const g of q.rows) {
+        const m = inviteMail(g);
+        try {
+          await sendMailRaw(g.email, m.subject, m.html);
+          await pool.query(`UPDATE photo_grants SET invited_at = now(), invite_error = NULL WHERE bib = $1`, [g.bib]); sent++; out.push({ bib: g.bib, ok: true });
+        } catch (e) {
+          await pool.query(`UPDATE photo_grants SET invite_error = $2 WHERE bib = $1`, [g.bib, String(e.message || e).slice(0, 200)]); failed++; out.push({ bib: g.bib, ok: false, error: String(e.message || e).slice(0, 120) });
+        }
+        await new Promise(r => setTimeout(r, 250));
+      }
+      res.json({ success: true, mode, sent, failed, rows: out, more: q.rowCount === 100 });
+    } catch (e) { console.error("grants invite error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
+  // POST {password, bib, remove_photos?:true} -> takes the free allowance away (and locks the free photos again if asked)
+  app.post("/api/photos/admin/grants/revoke", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const bib = normBib((req.body || {}).bib);
+      if (!bib) return res.status(400).json({ success: false, error: "bib required" });
+      const d = await pool.query(`DELETE FROM photo_grants WHERE bib = $1`, [bib]);
+      let locked = 0;
+      if ((req.body || {}).remove_photos) locked = (await pool.query(`DELETE FROM photo_picks WHERE bib = $1 AND order_id = 'grant'`, [bib])).rowCount;
+      res.json({ success: true, bib, revoked: d.rowCount, photos_locked_again: locked });
+    } catch (e) { console.error("grants revoke error:", e); res.status(500).json({ success: false, error: "Server error." }); }
   });
 
   // POST {password, bib, old_email?, new_email}
