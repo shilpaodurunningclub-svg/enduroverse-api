@@ -927,6 +927,67 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       res.json({ success: true, bib, reopened: d.rowCount });
     } catch (e) { console.error("grants reopen error:", e); res.status(500).json({ success: false, error: "Server error." }); }
   });
+  // POST {password, bib, name?, group?, email?, allowance?} -> edits one person. A new email replaces the old one (face + photos stay linked) and the person shows as "not invited" again.
+  app.post("/api/photos/admin/grants/edit", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {}, bib = normBib(b.bib);
+      const g = bib ? (await pool.query(`SELECT * FROM photo_grants WHERE bib = $1`, [bib])).rows[0] : null;
+      if (!g) return res.status(404).json({ success: false, error: "That person is not in the free list." });
+      const name = b.name === undefined ? g.name : String(b.name || "").trim().slice(0, 80);
+      const grp = b.group === undefined ? g.grp : String(b.group || "").trim().toLowerCase().slice(0, 30);
+      let allowance = g.allowance;
+      if (b.allowance !== undefined && b.allowance !== "") {
+        allowance = parseInt(b.allowance, 10);
+        if (!(allowance >= 1 && allowance <= 200)) return res.status(400).json({ success: false, error: "Free photos must be between 1 and 200." });
+        const used = (await pool.query(`SELECT count(*)::int AS n FROM photo_picks WHERE bib = $1 AND order_id = 'grant'`, [bib])).rows[0].n;
+        if (allowance < used) return res.status(400).json({ success: false, error: "This person has already unlocked " + used + " free photos, so the number cannot be lower than that." });
+      }
+      const oldE = String(g.email || "").trim().toLowerCase();
+      let newE = oldE, emailChanged = false;
+      if (b.email !== undefined && String(b.email).trim()) {
+        newE = String(b.email).trim().toLowerCase().slice(0, 254);
+        if (!emailOk(newE)) return res.status(400).json({ success: false, error: "Enter a valid email." });
+        emailChanged = newE !== oldE;
+      }
+      if (emailChanged) {
+        const clash = await pool.query(`SELECT 1 FROM photo_grants WHERE lower(email) = $1 AND bib <> $2 AND bib ~ '^(JDG|VOL|SUP|GST)[0-9]+$' LIMIT 1`, [newE, bib]);
+        if (clash.rowCount && /^(JDG|VOL|SUP|GST)[0-9]+$/.test(bib)) return res.status(400).json({ success: false, error: "That email already belongs to another person in the free list." });
+        if (oldE) await pool.query(`DELETE FROM photo_allowed_emails WHERE bib = $1 AND lower(email) = $2`, [bib, oldE]);
+        await pool.query(`INSERT INTO photo_allowed_emails (bib, email) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [bib, newE]);
+        if (oldE) {
+          const has = await pool.query(`SELECT 1 FROM photo_athletes WHERE bib = $1 AND lower(email) = $2`, [bib, newE]);
+          if (!has.rowCount) {
+            await pool.query(`UPDATE photo_athletes SET email = $3 WHERE bib = $1 AND lower(email) = $2`, [bib, oldE, newE]);
+            await pool.query(`UPDATE photo_activity SET email = $3 WHERE bib = $1 AND lower(email) = $2`, [bib, oldE, newE]);
+          }
+        }
+      }
+      await pool.query(`UPDATE photo_grants SET name = $2, grp = $3, allowance = $4, email = $5, invited_at = CASE WHEN $6 THEN NULL ELSE invited_at END, invite_error = CASE WHEN $6 THEN NULL ELSE invite_error END WHERE bib = $1`, [bib, name, grp, allowance, newE, emailChanged]);
+      res.json({ success: true, bib, email_changed: emailChanged });
+    } catch (e) { console.error("grants edit error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
+  // POST {password, bib} -> deletes the person from the free list. For a generated ID (JDG001...) everything about it is removed (login, face, free photos);
+  // for a real race BIB only the free allowance and the free photos are removed.
+  app.post("/api/photos/admin/grants/delete", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const bib = normBib((req.body || {}).bib);
+      if (!bib) return res.status(400).json({ success: false, error: "bib required" });
+      const g = (await pool.query(`SELECT bib FROM photo_grants WHERE bib = $1`, [bib])).rows[0];
+      if (!g) return res.status(404).json({ success: false, error: "That person is not in the free list." });
+      const gen = /^(JDG|VOL|SUP|GST)[0-9]+$/.test(bib);
+      const picks = (await pool.query(`DELETE FROM photo_picks WHERE bib = $1 AND order_id = 'grant'`, [bib])).rowCount;
+      await pool.query(`DELETE FROM photo_grants WHERE bib = $1`, [bib]);
+      if (gen) {
+        await pool.query(`DELETE FROM photo_allowed_emails WHERE bib = $1`, [bib]);
+        await pool.query(`DELETE FROM photo_athletes WHERE bib = $1`, [bib]);
+      }
+      res.json({ success: true, bib, deleted: true, generated_id: gen, free_photos_removed: picks });
+    } catch (e) { console.error("grants delete error:", e); res.status(500).json({ success: false, error: "Server error." }); }
+  });
   const escH = x => String(x == null ? "" : x).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   function inviteMail(g) {
     const role = /judge/i.test(g.grp || "") ? "judge" : /volunteer/i.test(g.grp || "") ? "volunteer" : /support|sponsor/i.test(g.grp || "") ? "supporter" : "guest";
