@@ -44,6 +44,10 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_orders (
       order_id TEXT PRIMARY KEY, bib TEXT, phone TEXT, amount INT, status TEXT DEFAULT 'created',
       payment_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), paid_at TIMESTAMPTZ)`);
+    await pool.query(`ALTER TABLE photo_orders ADD COLUMN IF NOT EXISTS kind TEXT`);
+    await pool.query(`ALTER TABLE photo_orders ADD COLUMN IF NOT EXISTS pick_ids TEXT`);
+    await pool.query(`ALTER TABLE photo_orders ADD COLUMN IF NOT EXISTS credits INT`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS photo_picks (bib TEXT, photo_id TEXT, order_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY (bib, photo_id))`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_coupons (
       code TEXT PRIMARY KEY, max_uses INT DEFAULT 1, used_count INT DEFAULT 0, expires_at TIMESTAMPTZ,
       note TEXT, active BOOLEAN DEFAULT true, created_at TIMESTAMPTZ DEFAULT now())`);
@@ -132,8 +136,34 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   async function isPaid(bib) {
     const a = await pool.query(`SELECT 1 FROM photo_paid_bibs WHERE bib = $1`, [bib]);
     if (a.rowCount) return "included";
-    const b = await pool.query(`SELECT 1 FROM photo_orders WHERE bib = $1 AND status = 'paid'`, [bib]);
+    const b = await pool.query(`SELECT 1 FROM photo_orders WHERE bib = $1 AND status = 'paid' AND coalesce(kind,'bundle') = 'bundle'`, [bib]);
     return b.rowCount ? "purchased" : null;
+  }
+
+  // ---------- pay per photo (packs) ----------
+  const PACK_PRICE = { 5: parseInt(process.env.PHOTO_PRICE_5 || "599", 10), 10: parseInt(process.env.PHOTO_PRICE_10 || "1099", 10) };
+  const MAX_PICK = 15;
+  // cheapest way to cover n photos with packs of 5 and 10. On equal cost, take the bigger total so the buyer keeps more credits.
+  function packQuote(n) {
+    const cost = [0], size = [0];
+    for (let i = 1; i <= n; i++) {
+      let bc = Infinity, bs = 0;
+      for (const k of [5, 10]) { const j = Math.max(0, i - k), c = PACK_PRICE[k] + cost[j], sz = k + size[j]; if (c < bc || (c === bc && sz > bs)) { bc = c; bs = sz; } }
+      cost.push(bc); size.push(bs);
+    }
+    return { cost: cost[n], size: size[n] };
+  }
+  // photo credits left = photos covered by packs the BIB paid for, minus photos already chosen
+  async function creditsOf(bib) {
+    if (!bib) return 0;
+    const a = await pool.query(`SELECT coalesce(sum(credits),0)::int AS c FROM photo_orders WHERE bib = $1 AND status = 'paid' AND kind = 'pack'`, [bib]);
+    const b = await pool.query(`SELECT count(*)::int AS n FROM photo_picks WHERE bib = $1`, [bib]);
+    return Math.max(a.rows[0].c - b.rows[0].n, 0);
+  }
+  async function picksOf(bib) {
+    if (!bib) return new Set();
+    const r = await pool.query(`SELECT photo_id FROM photo_picks WHERE bib = $1`, [bib]);
+    return new Set(r.rows.map(x => x.photo_id));
   }
 
   async function reconcileBib(bib) {
@@ -155,9 +185,16 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   async function markPaid(orderId, paymentId, paidPaise) {
     const up = await pool.query(
       `UPDATE photo_orders SET status = 'paid', payment_id = $1, paid_at = now()
-       WHERE order_id = $2 AND status NOT IN ('paid','void') AND ($3::int IS NULL OR amount = $3::int) RETURNING bib`,
+       WHERE order_id = $2 AND status NOT IN ('paid','void') AND ($3::int IS NULL OR amount = $3::int) RETURNING bib, kind, pick_ids, email, amount`,
       [paymentId, orderId, paidPaise == null ? null : paidPaise]);
-    if (up.rowCount) console.log("photo order paid for BIB " + up.rows[0].bib + " (" + paymentId + ")");
+    if (up.rowCount) {
+      console.log("photo order paid for BIB " + up.rows[0].bib + " (" + paymentId + ")");
+      if (up.rows[0].kind === "pack" && up.rows[0].pick_ids) {
+        for (const id of String(up.rows[0].pick_ids).split(",").filter(Boolean))
+          await pool.query(`INSERT INTO photo_picks (bib, photo_id, order_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, [up.rows[0].bib, id, orderId]);
+      }
+      sendPaymentMail(up.rows[0], orderId, paymentId);
+    }
     return up.rowCount > 0;
   }
 
@@ -170,17 +207,20 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   }
 
   // ---------- shaping results ----------
-  async function shape(rows, level) {
-    const paid = level === "paid";
+  async function shape(rows, level, picks) {
     const heatInfo = await heatLabels();
-    return Promise.all(rows.map(async r => ({
-      id: r.id,
-      w: r.width, h: r.height,
-      taken_at: r.taken_at,
-      heat: (r.heat_keys || []).map(k => heatInfo[k]).filter(Boolean)[0] || "",
-      thumb: await sign(paid ? r.med_key : r.preview_key, 3600),
-      hd: paid ? await sign(r.hd_key, 3600) : null,
-    })));
+    return Promise.all(rows.map(async r => {
+      const un = level === "paid" || !!(picks && picks.has(r.id));
+      return {
+        id: r.id,
+        w: r.width, h: r.height,
+        taken_at: r.taken_at,
+        heat: (r.heat_keys || []).map(k => heatInfo[k]).filter(Boolean)[0] || "",
+        thumb: await sign(un ? r.med_key : r.preview_key, 3600),
+        hd: un ? await sign(r.hd_key, 3600) : null,
+        unlocked: un && level !== "paid",
+      };
+    }));
   }
   let _heatCache = { at: 0, map: {}, list: [] };
   async function heatLabels() {
@@ -233,12 +273,10 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   });
 
   // ================= BIB + email (OTP) verification =================
-  async function sendOtpMail(to, code) {
+  async function sendMailRaw(to, subject, html) {
     const useSmtp = !!(process.env.SMTP_HOST || process.env.EMAIL_USER);
     const key = process.env.RESEND_API_KEY;
     if (!useSmtp && !key) throw new Error("mail_not_configured");
-    const subject = "Your Deadly Dozen photo access code: " + code;
-    const html = `<div style="font-family:Arial,sans-serif;max-width:480px"><h2>Deadly Dozen India – Race Photos</h2><p>Your verification code is</p><p style="font-size:32px;letter-spacing:6px;font-weight:bold">${code}</p><p>It is valid for 10 minutes. If you did not ask for it, you can ignore this email.</p></div>`;
     if (useSmtp) {
       const nodemailer = require("nodemailer");
       const port = parseInt(process.env.SMTP_PORT || "587", 10);
@@ -250,6 +288,26 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         body: JSON.stringify({ reply_to: "india@deadlydozen.in", from: process.env.MAIL_FROM || "Deadly Dozen <onboarding@resend.dev>", to: [to], subject, html }) });
       if (!r.ok) throw new Error("resend " + r.status);
     }
+  }
+  async function sendOtpMail(to, code) {
+    const subject = "Your Deadly Dozen photo access code: " + code;
+    const html = `<div style="font-family:Arial,sans-serif;max-width:480px"><h2>Deadly Dozen India – Race Photos</h2><p>Your verification code is</p><p style="font-size:32px;letter-spacing:6px;font-weight:bold">${code}</p><p>It is valid for 10 minutes. If you did not ask for it, you can ignore this email.</p></div>`;
+    await sendMailRaw(to, subject, html);
+  }
+  // Payment confirmation, sent once when an order is first marked paid (verify, webhook or reconcile). Never blocks or fails the payment.
+  async function sendPaymentMail(o, orderId, paymentId) {
+    try {
+      if (!o.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(o.email)) return;
+      const n = String(o.pick_ids || "").split(",").filter(Boolean).length;
+      const what = o.kind === "pack" ? (n + " race photo" + (n > 1 ? "s" : "") + " (HD, no watermark)") : "all your race photos (HD, no watermark, with ZIP download)";
+      const rs = "Rs " + (o.amount / 100).toLocaleString("en-IN");
+      const link = process.env.PHOTOS_PAGE_URL || "https://headless-qicjditfepb-shilpaodurunningcl-1412.wix-site-host.com/photos";
+      const html = `<div style="font-family:Arial,sans-serif;max-width:520px"><h2>Deadly Dozen India – Race Photos</h2><p><b>Payment received. Thank you!</b></p>
+<table style="border-collapse:collapse;font-size:15px"><tr><td style="padding:4px 14px 4px 0;color:#666">BIB</td><td><b>${o.bib}</b></td></tr><tr><td style="padding:4px 14px 4px 0;color:#666">Unlocked</td><td>${what}</td></tr><tr><td style="padding:4px 14px 4px 0;color:#666">Amount paid</td><td>${rs}</td></tr><tr><td style="padding:4px 14px 4px 0;color:#666">Payment ID</td><td>${paymentId || ""}</td></tr><tr><td style="padding:4px 14px 4px 0;color:#666">Order ID</td><td>${orderId}</td></tr></table>
+<p>Open your gallery, sign in with your BIB and this email, and tap the HD button on your photos:</p><p><a href="${link}" style="background:#e0392c;color:#fff;padding:10px 18px;text-decoration:none;border-radius:6px;display:inline-block">Open my photos</a></p>
+<p style="color:#666;font-size:13px">Questions? Reply to this email or write to india@deadlydozen.in with your BIB number.</p></div>`;
+      await sendMailRaw(o.email, "Deadly Dozen photos: payment received for BIB " + o.bib, html);
+    } catch (e) { console.error("payment mail failed for BIB " + o.bib + ":", e.message); }
   }
   const emailOk = e => /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(e);
   const hashCode = (email, bib, code) => crypto.createHmac("sha256", cfg.tokenSecret).update(email + "|" + bib + "|" + code).digest("hex");
@@ -340,8 +398,10 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         const ord = await pool.query(`SELECT status, amount FROM photo_orders WHERE bib = $1`, [b]);
         const cp = await pool.query(`SELECT code, used_count, max_uses, active FROM photo_coupons WHERE bib = $1`, [b]).catch(() => ({ rows: [] }));
         const ph = await pool.query(`SELECT count(*)::int AS n FROM photos WHERE $1 = ANY(bibs)`, [b]);
+        const pk = await pool.query(`SELECT count(*)::int AS n FROM photo_picks WHERE bib = $1`, [b]).catch(() => ({ rows: [{ n: 0 }] }));
         const fb = await pool.query(`SELECT detail, to_char(at AT TIME ZONE 'Asia/Kolkata','DD Mon HH24:MI') AS at FROM photo_activity WHERE bib = $1 AND action = 'face_rejected' ORDER BY id DESC LIMIT 1`, [b]).catch(() => ({ rows: [] }));
         out.push({ bib: b, in_race_list: !!nm, name: nm ? nm.name : "", paid: !!paid.rowCount || !!bought, paid_source: paid.rows[0] ? paid.rows[0].source : (bought ? "paid on site" : ""),
+          photos_bought: pk.rows[0].n,
           last_face_block: fb.rows[0] ? fb.rows[0].detail + " (" + fb.rows[0].at + " IST)" : "",
           emails: ath.rows, orders: ord.rows, coupons: cp.rows, photos_tagged: ph.rows[0].n });
       }
@@ -460,7 +520,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       await heatLabels();
       const st = await getSettings();
       const link = st.mode === "link" && st.gallery_url;
-      res.json({ success: true, price: cfg.price, configured: !!cfg.bucket || !!link, heats: _heatCache.list, otp: true, browse: process.env.PHOTOS_ALLOW_BROWSE === "1", mode: link ? "link" : "import", preview_url: link ? (st.preview_url || "") : "" });
+      res.json({ success: true, price: cfg.price, configured: !!cfg.bucket || !!link, heats: _heatCache.list, otp: true, packs: PACK_PRICE, max_pick: MAX_PICK, browse: process.env.PHOTOS_ALLOW_BROWSE === "1", mode: link ? "link" : "import", preview_url: link ? (st.preview_url || "") : "" });
     } catch (e) { console.error("photos config error:", e); res.status(500).json({ success: false }); }
   });
 
@@ -598,7 +658,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const list = [...ids.keys()].slice(0, MAX_RESULTS);
       const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [list]);
       logAct(ftok, "face_search", q.rowCount + " photos");
-      res.json({ success: true, mode: "face", total: q.rowCount, level, photos: await shape(q.rows, level) });
+      res.json({ success: true, mode: "face", total: q.rowCount, level, credits: await creditsOf(ftok.bib), photos: await shape(q.rows, level, await picksOf(ftok.bib)) });
     } catch (e) { console.error("face search error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
   });
 
@@ -624,7 +684,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. More photos are being added – please check again later." });
       const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [[...ids].slice(0, MAX_RESULTS)]);
       logAct(tok, "my_photos", q.rowCount + " photos");
-      res.json({ success: true, mode: "face", total: q.rowCount, level, photos: await shape(q.rows, level) });
+      res.json({ success: true, mode: "face", total: q.rowCount, level, credits: await creditsOf(tok.bib), photos: await shape(q.rows, level, await picksOf(tok.bib)) });
     } catch (e) { console.error("my photos error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
   });
 
@@ -639,7 +699,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const { limit, offset } = pageOf(req);
       const q = await pool.query(`SELECT *, count(*) OVER() AS total FROM photos WHERE bibs && ARRAY[$1]::text[] ORDER BY taken_at LIMIT $2 OFFSET $3`, [String(tok.bib).toUpperCase(), limit, offset]);
       const level = levelOf(tok);
-      res.json({ success: true, mode: "bib", total: q.rows.length ? +q.rows[0].total : 0, level, photos: await shape(q.rows, level) });
+      res.json({ success: true, mode: "bib", total: q.rows.length ? +q.rows[0].total : 0, level, credits: await creditsOf(tok.bib), photos: await shape(q.rows, level, await picksOf(tok.bib)) });
     } catch (e) { console.error("photos mine error:", e); res.status(500).json({ success: false, error: "Server error." }); }
   });
 
@@ -651,16 +711,39 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const tok = readToken((req.body || {}).token);
       if (!tok) return res.status(401).json({ success: false, error: "Please unlock with your BIB number first." });
       if (await isPaid(tok.bib)) return res.status(409).json({ success: false, error: "This BIB already has full HD access." });
+      if (limited("ord|" + tok.bib, 30, 3600000)) return res.status(429).json({ success: false, error: "Too many payment attempts. Please try again in a while." });
+      // body.pack = 5 or 10 plus body.ids = exactly that many photos -> separate pack purchase. No pack -> the full bundle.
+      let kind = "bundle", pickIds = null, amountPaise = cfg.price * 100, packSize = 0;
+      const body = req.body || {};
+      const want = Array.isArray(body.ids) ? [...new Set(body.ids.map(x => String(x).slice(0, 64)).filter(Boolean))] : [];
+      const packN = parseInt(body.pack, 10);
+      if (packN && ![5, 10, 15].includes(packN)) return res.status(400).json({ success: false, error: "Please choose a pack of 5 or 10 photos." });
+      if (packN && !want.length) return res.status(400).json({ success: false, error: "Please select your photos first." });
+      if (want.length) {
+        // tick 5, 10 or both: exactly 5, 10 or 15 photos, one payment at the sum of the pack prices. No partial packs.
+        const n = want.length;
+        if (![5, 10, 15].includes(n)) return res.status(400).json({ success: false, error: "Please select exactly 5, 10 or 15 photos." });
+        if (packN && packN !== n) return res.status(400).json({ success: false, error: "Please select exactly " + packN + " photos for your choice." });
+        const price = n === 15 ? PACK_PRICE[5] + PACK_PRICE[10] : PACK_PRICE[n];
+        const have = await picksOf(tok.bib);
+        const ids = want.filter(i => !have.has(i));
+        if (ids.length !== n) return res.status(400).json({ success: false, error: "You already own some of these photos. Please choose others." });
+        const ex = await pool.query(`SELECT id FROM photos WHERE id = ANY($1)`, [ids]);
+        if (ex.rowCount !== ids.length) return res.status(400).json({ success: false, error: "Some selected photos were not found." });
+        amountPaise = price * 100; packSize = n;
+        kind = "pack"; pickIds = ids.join(",");
+      }
+      // no packN: the full bundle at the normal price (packs bought earlier are not deducted)
       const auth = Buffer.from(rzp.keyId + ":" + rzp.secret).toString("base64");
       const r = await fetch("https://api.razorpay.com/v1/orders", {
         method: "POST", headers: { Authorization: "Basic " + auth, "Content-Type": "application/json" },
-        body: JSON.stringify({ amount: cfg.price * 100, currency: "INR", receipt: ("ph_" + tok.bib + "_" + Date.now()).slice(0, 40), notes: { kind: "photos", bib: tok.bib } })
+        body: JSON.stringify({ amount: amountPaise, currency: "INR", receipt: ("ph_" + tok.bib + "_" + Date.now()).slice(0, 40), notes: { kind: kind === "pack" ? "photo-pack" : "photos", bib: tok.bib } })
       });
       const order = await r.json();
       if (!r.ok) { console.error("photo order error:", order); return res.status(502).json({ success: false, error: "Could not start payment." }); }
       const ath = await pool.query(`SELECT phone FROM wave_phones WHERE upper(replace(bib,' ','')) = $1 LIMIT 1`, [tok.bib]);
-      await pool.query(`INSERT INTO photo_orders (order_id, bib, phone, amount, email) VALUES ($1,$2,$3,$4,$5)`, [order.id, tok.bib, ath.rows[0] ? ath.rows[0].phone : null, order.amount, tok.email || null]);
-      res.json({ success: true, key_id: rzp.keyId, order_id: order.id, amount: order.amount, bib: tok.bib });
+      await pool.query(`INSERT INTO photo_orders (order_id, bib, phone, amount, email, kind, pick_ids, credits) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [order.id, tok.bib, ath.rows[0] ? ath.rows[0].phone : null, order.amount, tok.email || null, kind, pickIds, packSize || null]);
+      res.json({ success: true, key_id: rzp.keyId, order_id: order.id, amount: order.amount, bib: tok.bib, kind, count: pickIds ? pickIds.split(",").length : 0, pack_size: packSize });
     } catch (e) { console.error("photos pay order error:", e); res.status(500).json({ success: false, error: "Server error starting payment." }); }
   });
 
@@ -671,8 +754,12 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const expected = crypto.createHmac("sha256", rzp.secret).update(b.razorpay_order_id + "|" + b.razorpay_payment_id).digest("hex");
       if (!b.razorpay_signature || expected !== b.razorpay_signature) return res.status(400).json({ success: false, error: "Payment verification failed." });
       await markPaid(b.razorpay_order_id, b.razorpay_payment_id, null);
-      const o = await pool.query(`SELECT bib, email FROM photo_orders WHERE order_id = $1 AND status = 'paid'`, [b.razorpay_order_id]);
+      const o = await pool.query(`SELECT bib, email, kind, pick_ids FROM photo_orders WHERE order_id = $1 AND status = 'paid'`, [b.razorpay_order_id]);
       if (!o.rowCount) return res.status(404).json({ success: false, error: "Order not found." });
+      if (o.rows[0].kind === "pack") {
+        const full = await isPaid(o.rows[0].bib);
+        return res.json({ success: true, token: signToken({ bib: o.rows[0].bib, email: o.rows[0].email || undefined, lvl: full ? "paid" : "preview" }), level: full ? "paid" : "preview", unlocked: String(o.rows[0].pick_ids || "").split(",").filter(Boolean).length, credits: await creditsOf(o.rows[0].bib) });
+      }
       res.json({ success: true, token: signToken({ bib: o.rows[0].bib, email: o.rows[0].email || undefined, lvl: "paid" }), level: "paid" });
     } catch (e) { console.error("photos pay verify error:", e); res.status(500).json({ success: false, error: "Server error verifying payment." }); }
   });
@@ -682,8 +769,9 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     try {
       if (!needBucket(res)) return;
       const tok = tokenFrom(req);
-      if (!tok || tok.lvl !== "paid") return res.status(403).json({ success: false, error: "Downloads are available after payment." });
-      const q = await pool.query(`SELECT hd_key FROM photos WHERE id = $1`, [String(req.params.id).slice(0, 64)]);
+      const pid = String(req.params.id).slice(0, 64);
+      if (!tok || (tok.lvl !== "paid" && !(await picksOf(tok.bib)).has(pid))) return res.status(403).json({ success: false, error: "Downloads are available after payment." });
+      const q = await pool.query(`SELECT hd_key FROM photos WHERE id = $1`, [pid]);
       if (!q.rowCount) return res.status(404).json({ success: false, error: "Photo not found." });
       logAct(tok, "download", req.params.id);
       const url = await sign(q.rows[0].hd_key, 300, { ResponseContentDisposition: 'attachment; filename="deadly-dozen-' + req.params.id + '.jpg"' });
@@ -696,8 +784,9 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     try {
       if (!needBucket(res)) return;
       const tok = tokenFrom(req);
-      if (!tok || tok.lvl !== "paid") return res.status(403).json({ success: false, error: "Downloads are available after payment." });
-      const ids = String(req.query.ids || "").split(",").map(s => s.trim()).filter(Boolean).slice(0, MAX_RESULTS);
+      if (!tok) return res.status(403).json({ success: false, error: "Downloads are available after payment." });
+      let ids = String(req.query.ids || "").split(",").map(s => s.trim()).filter(Boolean).slice(0, MAX_RESULTS);
+      if (tok.lvl !== "paid") { const own = await picksOf(tok.bib); ids = ids.filter(i => own.has(i)); if (!ids.length) return res.status(403).json({ success: false, error: "Downloads are available after payment." }); }
       if (!ids.length) return res.status(400).json({ success: false, error: "No photos selected." });
       const q = await pool.query(`SELECT id, hd_key FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [ids]);
       logAct(tok, "zip", ids.length + " photos");
@@ -819,7 +908,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     const [p, t, o, pb] = await Promise.all([
       pool.query(`SELECT count(*)::int AS n, count(*) FILTER (WHERE cardinality(bibs) > 0)::int AS with_bibs, count(*) FILTER (WHERE cardinality(heat_keys) > 0)::int AS with_heat FROM photos`),
       pool.query(`SELECT count(*)::int AS n FROM photo_paid_bibs`),
-      pool.query(`SELECT count(*) FILTER (WHERE status='paid')::int AS paid, count(*) FILTER (WHERE status<>'paid')::int AS pending, coalesce(sum(amount) FILTER (WHERE status='paid'),0)::int AS paise FROM photo_orders`),
+      pool.query(`SELECT count(*) FILTER (WHERE status='paid')::int AS paid, count(*) FILTER (WHERE status<>'paid')::int AS pending, coalesce(sum(amount) FILTER (WHERE status='paid'),0)::int AS paise, count(*) FILTER (WHERE status='paid' AND coalesce(kind,'bundle')='bundle')::int AS bundle_paid, coalesce(sum(amount) FILTER (WHERE status='paid' AND coalesce(kind,'bundle')='bundle'),0)::int AS bundle_paise, count(*) FILTER (WHERE status='paid' AND kind='pack')::int AS pack_paid, coalesce(sum(amount) FILTER (WHERE status='paid' AND kind='pack'),0)::int AS pack_paise, coalesce(sum(credits) FILTER (WHERE status='paid' AND kind='pack'),0)::int AS pack_photos, count(DISTINCT bib) FILTER (WHERE status='paid' AND kind='pack')::int AS pack_buyers FROM photo_orders`),
       pool.query(`SELECT bib, phone, status, created_at, paid_at FROM photo_orders ORDER BY created_at DESC LIMIT 50`)]);
     res.json({ success: true, photos: p.rows[0], included_bibs: t.rows[0].n, orders: o.rows[0], recent_orders: pb.rows });
   });
@@ -1243,10 +1332,13 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const b = req.body || {};
       const bib = normBib(b.bib);
       if (!bib) return res.status(400).json({ success: false, error: "Enter a BIB." });
-      const rows = (await pool.query(`SELECT order_id, amount, paid_at FROM photo_orders WHERE bib = $1 AND status = 'paid' ORDER BY created_at`, [bib])).rows;
+      const one = b.order_id ? String(b.order_id).slice(0, 64) : null;
+      const rows = (await pool.query(`SELECT order_id, amount, paid_at, kind, pick_ids FROM photo_orders WHERE bib = $1 AND status = 'paid' AND ($2::text IS NULL OR order_id = $2) ORDER BY created_at`, [bib, one])).rows;
       if (b.confirm !== "VOID") return res.json({ success: true, dry_run: true, bib, paid_orders: rows });
-      const up = await pool.query(`UPDATE photo_orders SET status = 'void' WHERE bib = $1 AND status = 'paid'`, [bib]);
-      res.json({ success: true, bib, voided: up.rowCount, in_paid_list: !!(await pool.query(`SELECT 1 FROM photo_paid_bibs WHERE bib = $1`, [bib])).rowCount });
+      const up = await pool.query(`UPDATE photo_orders SET status = 'void' WHERE bib = $1 AND status = 'paid' AND ($2::text IS NULL OR order_id = $2)`, [bib, one]);
+      // a voided photo pack also takes back the photos it unlocked
+      const taken = await pool.query(`DELETE FROM photo_picks WHERE bib = $1 AND order_id = ANY($2)`, [bib, rows.map(r => r.order_id)]);
+      res.json({ success: true, bib, voided: up.rowCount, photos_locked_again: taken.rowCount, in_paid_list: !!(await pool.query(`SELECT 1 FROM photo_paid_bibs WHERE bib = $1`, [bib])).rowCount });
     } catch (e) { console.error("order void error:", e); res.status(500).json({ success: false, error: "Could not cancel the order." }); }
   });
 
@@ -1302,6 +1394,11 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         part.forEach(x => { keys.push(x.r.med_key, x.r.preview_key); if (/^hd\//.test(x.r.hd_key)) keys.push(x.r.hd_key); });
         const out = await _s3.send(new _cmds.DeleteObjectsCommand({ Bucket: cfg.bucket, Delete: { Objects: keys.map(Key => ({ Key })), Quiet: true } }));
         fileErrors += (out.Errors || []).length;
+        // photos someone already paid for (packs) move to the full-size twin, so they stay unlocked
+        for (const x of part) {
+          await pool.query(`INSERT INTO photo_picks (bib, photo_id, order_id) SELECT bib, $2, order_id FROM photo_picks WHERE photo_id = $1 ON CONFLICT DO NOTHING`, [x.r.id, x.t.id]);
+          await pool.query(`DELETE FROM photo_picks WHERE photo_id = $1`, [x.r.id]);
+        }
         await pool.query(`DELETE FROM photos WHERE id = ANY($1)`, [part.map(x => x.r.id)]);
       }
       res.json({ success: true, removed: ids.length, faces_removed: faceIds.length, file_errors: fileErrors, ...summary });
