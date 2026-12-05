@@ -1652,11 +1652,14 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       // files this site made (med/ preview/, and hd/ copies) + database rows, in batches
       s3();
       let fileErrors = 0;
-      for (let i = 0; i < del.length; i += 1000) {
-        const part = del.slice(i, i + 1000), keys = [];
+      for (let i = 0; i < del.length; i += 300) {
+        const part = del.slice(i, i + 300), keys = [];
         part.forEach(x => { keys.push(x.r.med_key, x.r.preview_key); if (/^hd\//.test(x.r.hd_key)) keys.push(x.r.hd_key); });
-        const out = await _s3.send(new _cmds.DeleteObjectsCommand({ Bucket: cfg.bucket, Delete: { Objects: keys.map(Key => ({ Key })), Quiet: true } }));
-        fileErrors += (out.Errors || []).length;
+        const uniq = [...new Set(keys.filter(k => typeof k === "string" && k.length > 0))];
+        for (let k = 0; k < uniq.length; k += 900) {   // S3 accepts at most 1000 keys per delete request
+          const out = await _s3.send(new _cmds.DeleteObjectsCommand({ Bucket: cfg.bucket, Delete: { Objects: uniq.slice(k, k + 900).map(Key => ({ Key })), Quiet: true } }));
+          fileErrors += (out.Errors || []).length;
+        }
         // photos someone already paid for (packs) move to the full-size twin, so they stay unlocked
         for (const x of part) {
           await pool.query(`INSERT INTO photo_picks (bib, photo_id, order_id) SELECT bib, $2, order_id FROM photo_picks WHERE photo_id = $1 ON CONFLICT DO NOTHING`, [x.r.id, x.t.id]);
