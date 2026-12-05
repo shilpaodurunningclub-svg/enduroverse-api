@@ -1602,6 +1602,23 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       }
     }
   }
+  // face data of photos that no longer exist in the gallery (athlete selfie faces "ath:BIB" are never touched)
+  async function orphanFaces() {
+    const { client, sdk } = rek();
+    const have = new Set((await pool.query(`SELECT id FROM photos`)).rows.map(r => r.id));
+    let token; const faceIds = [];
+    do {
+      const out = await rekRetry(() => client.send(new sdk.ListFacesCommand({ CollectionId: cfg.collection, NextToken: token, MaxResults: 1000 })));
+      (out.Faces || []).forEach(f => { const x = f.ExternalImageId || ""; if (/^s[0-9a-f]{16}$/.test(x) && !have.has(x)) faceIds.push(f.FaceId); });
+      token = out.NextToken;
+      await new Promise(ok => setTimeout(ok, 300));
+    } while (token);
+    for (let i = 0; i < faceIds.length; i += 500) {
+      await rekRetry(() => client.send(new sdk.DeleteFacesCommand({ CollectionId: cfg.collection, FaceIds: faceIds.slice(i, i + 500) })));
+      await new Promise(ok => setTimeout(ok, 300));
+    }
+    return faceIds.length;
+  }
   app.post("/api/photos/admin/clean-old", async (req, res) => {
     if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
     try {
@@ -1611,6 +1628,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const b = req.body || {};
       const prefix = String(b.prefix || "hd-full/").replace(/^\/+/, "").slice(0, 300);
       const real = b.confirm === "DELETE" && b.dry_run !== true;
+      if (b.faces_only === true && real) { const n = await orphanFaces(); return res.json({ success: true, faces_removed: n }); }
       const norm = k => String(k || "").split("/").pop().replace(/\.[^.]+$/, "").replace(/^upload-/i, "").toLowerCase();
       const shape = r => (r.width && r.height) ? Math.max(r.width, r.height) / Math.min(r.width, r.height) : 0;
       const all = (await pool.query(`SELECT id, hd_key, med_key, preview_key, width, height FROM photos`)).rows;
@@ -1631,19 +1649,6 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
 
       const ids = del.map(x => x.r.id);
       if (!ids.length) return res.json({ success: true, removed: 0, ...summary });
-      // faces of these photos
-      const { client, sdk } = rek();
-      const want = new Set(ids); let token; const faceIds = [];
-      do {
-        const out = await rekRetry(() => client.send(new sdk.ListFacesCommand({ CollectionId: cfg.collection, NextToken: token, MaxResults: 1000 })));
-        (out.Faces || []).forEach(f => { if (want.has(f.ExternalImageId)) faceIds.push(f.FaceId); });
-        token = out.NextToken;
-        await new Promise(ok => setTimeout(ok, 250));
-      } while (token);
-      for (let i = 0; i < faceIds.length; i += 500) {
-        await rekRetry(() => client.send(new sdk.DeleteFacesCommand({ CollectionId: cfg.collection, FaceIds: faceIds.slice(i, i + 500) })));
-        await new Promise(ok => setTimeout(ok, 250));
-      }
       // files this site made (med/ preview/, and hd/ copies) + database rows, in batches
       s3();
       let fileErrors = 0;
@@ -1659,7 +1664,10 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         }
         await pool.query(`DELETE FROM photos WHERE id = ANY($1)`, [part.map(x => x.r.id)]);
       }
-      res.json({ success: true, removed: ids.length, faces_removed: faceIds.length, file_errors: fileErrors, ...summary });
+      // the photos are gone from the gallery; now clear their face data (best effort: if AWS is busy this can be repeated with faces_only)
+      let faces = 0, facesNote = "";
+      try { faces = await orphanFaces(); } catch (e) { facesNote = "Photos removed. Face data not cleaned yet (" + (e.message || "AWS busy") + "). It is harmless; repeat with faces_only to finish."; }
+      res.json({ success: true, removed: ids.length, faces_removed: faces, faces_note: facesNote, file_errors: fileErrors, ...summary });
     } catch (e) { console.error("clean-old error:", e); res.status(500).json({ success: false, error: "Clean-up failed: " + (e.message || "server error") }); }
   });
 
