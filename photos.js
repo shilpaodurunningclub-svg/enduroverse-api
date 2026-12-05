@@ -842,6 +842,29 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     } catch (e) { console.error("photos zip error:", e); if (!res.headersSent) res.status(500).json({ success: false }); else res.end(); }
   });
 
+  // organiser (read-only): what did this BIB buy/choose, what was downloaded, and do any chosen photos point at the same file?
+  app.get("/api/photos/admin/picks", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const bib = normBib(req.query.bib);
+      if (!bib) return res.status(400).json({ success: false, error: "bib required" });
+      const base = k => String(k || "").split("/").pop().toLowerCase();
+      const p = await pool.query(`SELECT k.photo_id, k.order_id, k.created_at AS picked_at, p.hd_key, p.preview_key, p.width, p.height, p.taken_at
+        FROM photo_picks k LEFT JOIN photos p ON p.id = k.photo_id WHERE k.bib = $1 ORDER BY k.created_at, k.photo_id`, [bib]);
+      const keys = [...new Set(p.rows.map(r => r.hd_key).filter(Boolean))];
+      const names = [...new Set(p.rows.map(r => base(r.hd_key)).filter(Boolean))];
+      const same = keys.length ? (await pool.query(`SELECT id, hd_key FROM photos WHERE hd_key = ANY($1)`, [keys])).rows : [];
+      const sameByKey = {}; same.forEach(r => { (sameByKey[r.hd_key] = sameByKey[r.hd_key] || []).push(r.id); });
+      const sameName = names.length ? (await pool.query(`SELECT id, hd_key FROM photos WHERE lower(regexp_replace(hd_key, '^.*/', '')) = ANY($1)`, [names])).rows : [];
+      const byName = {}; sameName.forEach(r => { (byName[base(r.hd_key)] = byName[base(r.hd_key)] || []).push(r.id + " (" + r.hd_key + ")"); });
+      const picks = p.rows.map(r => ({ photo_id: r.photo_id, order_id: r.order_id, picked_at: r.picked_at, hd_key: r.hd_key, size: r.width && r.height ? r.width + "x" + r.height : null, same_hd_key_as: (sameByKey[r.hd_key] || []).filter(x => x !== r.photo_id), same_file_name_as: (byName[base(r.hd_key)] || []).filter(x => x.split(" ")[0] !== r.photo_id) }));
+      const dups = {}; picks.forEach(r => { if (r.hd_key) dups[r.hd_key] = (dups[r.hd_key] || 0) + 1; });
+      const dl = await pool.query(`SELECT action, detail, at FROM photo_activity WHERE bib = $1 AND action IN ('download','zip') ORDER BY at`, [bib]);
+      res.json({ success: true, bib, picks_count: picks.length, picks_sharing_one_file: Object.values(dups).filter(n => n > 1).length, picks, downloads: dl.rows });
+    } catch (e) { console.error("picks diag error:", e); res.status(500).json({ success: false, error: "Server error" }); }
+  });
+
   // ================= email allowlist (organiser) =================
   // POST {password, rows:[{bib,email}], replace?:true}  -> load/add allowed emails. replace=true clears the list first.
   app.post("/api/photos/admin/allowlist", async (req, res) => {
