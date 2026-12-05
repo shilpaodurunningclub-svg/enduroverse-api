@@ -38,6 +38,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       id TEXT PRIMARY KEY, hd_key TEXT NOT NULL, med_key TEXT NOT NULL, preview_key TEXT NOT NULL,
       taken_at TIMESTAMPTZ, heat_keys TEXT[] DEFAULT '{}', bibs TEXT[] DEFAULT '{}',
       width INT, height INT, created_at TIMESTAMPTZ DEFAULT now())`);
+    await pool.query(`ALTER TABLE photos ADD COLUMN IF NOT EXISTS hidden BOOLEAN DEFAULT false`);
     await pool.query(`CREATE INDEX IF NOT EXISTS photos_heat_idx ON photos USING GIN (heat_keys)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS photos_bibs_idx ON photos USING GIN (bibs)`);
     await pool.query(`CREATE TABLE IF NOT EXISTS photo_paid_bibs (bib TEXT PRIMARY KEY, source TEXT, created_at TIMESTAMPTZ DEFAULT now())`);
@@ -580,11 +581,11 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       let mode = "heat", rows, total;
       if (bibs.length) {
         const q = await pool.query(
-          `SELECT *, count(*) OVER() AS total FROM photos WHERE $1 = ANY(heat_keys) AND bibs && $2 ORDER BY taken_at LIMIT $3 OFFSET $4`, [heat, bibs, limit, offset]);
+          `SELECT *, count(*) OVER() AS total FROM photos WHERE $1 = ANY(heat_keys) AND bibs && $2 AND NOT COALESCE(hidden,false) ORDER BY taken_at LIMIT $3 OFFSET $4`, [heat, bibs, limit, offset]);
         if (q.rowCount) { mode = "bib"; rows = q.rows; total = +q.rows[0].total; }
       }
       if (!rows) {
-        const q = await pool.query(`SELECT *, count(*) OVER() AS total FROM photos WHERE $1 = ANY(heat_keys) ORDER BY taken_at LIMIT $2 OFFSET $3`, [heat, limit, offset]);
+        const q = await pool.query(`SELECT *, count(*) OVER() AS total FROM photos WHERE $1 = ANY(heat_keys) AND NOT COALESCE(hidden,false) ORDER BY taken_at LIMIT $2 OFFSET $3`, [heat, limit, offset]);
         rows = q.rows; total = rows.length ? +rows[0].total : 0;
       }
       res.json({ success: true, mode, matched: matchedNames, total, level, photos: await shape(rows, level) });
@@ -671,7 +672,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       }
       if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. More photos are being added – please check again later." });
       const list = [...ids.keys()].slice(0, MAX_RESULTS);
-      const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [list]);
+      const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) AND NOT COALESCE(hidden,false) ORDER BY taken_at`, [list]);
       logAct(ftok, "face_search", q.rowCount + " photos");
       res.json({ success: true, mode: "face", total: q.rowCount, level, credits: await creditsOf(ftok.bib), grant: await grantOf(ftok.bib), photos: await shape(q.rows, level, await picksOf(ftok.bib)) });
     } catch (e) { console.error("face search error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
@@ -697,7 +698,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
         throw e;
       }
       if (!ids.size) return res.json({ success: true, mode: "face", total: 0, photos: [], level, message: "No matching photos yet. More photos are being added – please check again later." });
-      const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) ORDER BY taken_at`, [[...ids].slice(0, MAX_RESULTS)]);
+      const q = await pool.query(`SELECT * FROM photos WHERE id = ANY($1) AND NOT COALESCE(hidden,false) ORDER BY taken_at`, [[...ids].slice(0, MAX_RESULTS)]);
       logAct(tok, "my_photos", q.rowCount + " photos");
       res.json({ success: true, mode: "face", total: q.rowCount, level, credits: await creditsOf(tok.bib), grant: await grantOf(tok.bib), photos: await shape(q.rows, level, await picksOf(tok.bib)) });
     } catch (e) { console.error("my photos error:", e); res.status(500).json({ success: false, error: "Server error. Please try again." }); }
@@ -712,7 +713,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const tok = tokenFrom(req);
       if (!tok) return res.status(401).json({ success: false, error: "Please unlock with your BIB number first." });
       const { limit, offset } = pageOf(req);
-      const q = await pool.query(`SELECT *, count(*) OVER() AS total FROM photos WHERE bibs && ARRAY[$1]::text[] ORDER BY taken_at LIMIT $2 OFFSET $3`, [String(tok.bib).toUpperCase(), limit, offset]);
+      const q = await pool.query(`SELECT *, count(*) OVER() AS total FROM photos WHERE bibs && ARRAY[$1]::text[] AND NOT COALESCE(hidden,false) ORDER BY taken_at LIMIT $2 OFFSET $3`, [String(tok.bib).toUpperCase(), limit, offset]);
       const level = levelOf(tok);
       res.json({ success: true, mode: "bib", total: q.rows.length ? +q.rows[0].total : 0, level, credits: await creditsOf(tok.bib), grant: await grantOf(tok.bib), photos: await shape(q.rows, level, await picksOf(tok.bib)) });
     } catch (e) { console.error("photos mine error:", e); res.status(500).json({ success: false, error: "Server error." }); }
@@ -1151,7 +1152,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
     await ready;
     const [p, t, o, pb] = await Promise.all([
-      pool.query(`SELECT count(*)::int AS n, count(*) FILTER (WHERE cardinality(bibs) > 0)::int AS with_bibs, count(*) FILTER (WHERE cardinality(heat_keys) > 0)::int AS with_heat FROM photos`),
+      pool.query(`SELECT count(*) FILTER (WHERE NOT COALESCE(hidden,false))::int AS n, count(*) FILTER (WHERE NOT COALESCE(hidden,false) AND cardinality(bibs) > 0)::int AS with_bibs, count(*) FILTER (WHERE NOT COALESCE(hidden,false) AND cardinality(heat_keys) > 0)::int AS with_heat, count(*) FILTER (WHERE COALESCE(hidden,false))::int AS hidden FROM photos`),
       pool.query(`SELECT count(*)::int AS n FROM photo_paid_bibs`),
       pool.query(`SELECT count(*) FILTER (WHERE status='paid')::int AS paid, count(*) FILTER (WHERE status<>'paid')::int AS pending, coalesce(sum(amount) FILTER (WHERE status='paid'),0)::int AS paise, count(*) FILTER (WHERE status='paid' AND coalesce(kind,'bundle')='bundle')::int AS bundle_paid, coalesce(sum(amount) FILTER (WHERE status='paid' AND coalesce(kind,'bundle')='bundle'),0)::int AS bundle_paise, count(*) FILTER (WHERE status='paid' AND kind='pack')::int AS pack_paid, coalesce(sum(amount) FILTER (WHERE status='paid' AND kind='pack'),0)::int AS pack_paise, coalesce(sum(credits) FILTER (WHERE status='paid' AND kind='pack'),0)::int AS pack_photos, count(DISTINCT bib) FILTER (WHERE status='paid' AND kind='pack')::int AS pack_buyers FROM photo_orders`),
       pool.query(`SELECT bib, phone, status, created_at, paid_at FROM photo_orders ORDER BY created_at DESC LIMIT 50`)]);
@@ -1602,6 +1603,30 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       }
     }
   }
+  // organiser: hide the small old photos that have no full-size copy (reversible: unhide:true). Photos a buyer already owns stay visible.
+  app.post("/api/photos/admin/hide-small", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {};
+      const prefix = String(b.prefix || "hd-full/").replace(/^\/+/, "").slice(0, 300);
+      const real = b.confirm === "HIDE" && b.dry_run !== true;
+      if (b.unhide === true) {
+        if (!real) return res.json({ success: true, dry_run: true, will_unhide: (await pool.query(`SELECT count(*)::int AS n FROM photos WHERE hidden`)).rows[0].n });
+        const u = await pool.query(`UPDATE photos SET hidden = false WHERE hidden`);
+        return res.json({ success: true, unhidden: u.rowCount });
+      }
+      const where = `NOT COALESCE(hidden,false) AND left(hd_key, $1) <> $2 AND id NOT IN (SELECT photo_id FROM photo_picks)`;
+      const args = [prefix.length, prefix];
+      const will = (await pool.query(`SELECT count(*)::int AS n FROM photos WHERE ${where}`, args)).rows[0].n;
+      const owned = (await pool.query(`SELECT count(*)::int AS n FROM photos WHERE NOT COALESCE(hidden,false) AND left(hd_key, $1) <> $2 AND id IN (SELECT photo_id FROM photo_picks)`, args)).rows[0].n;
+      let hidden = 0;
+      if (real) hidden = (await pool.query(`UPDATE photos SET hidden = true WHERE ${where}`, args)).rowCount;
+      const c = (await pool.query(`SELECT count(*) FILTER (WHERE NOT COALESCE(hidden,false))::int AS visible, count(*) FILTER (WHERE COALESCE(hidden,false))::int AS hidden_total FROM photos`)).rows[0];
+      res.json({ success: true, dry_run: !real, will_hide: will, hidden_now: hidden, small_but_owned_by_buyers_stay_visible: owned, visible_photos: c.visible, hidden_photos: c.hidden_total });
+    } catch (e) { console.error("hide-small error:", e); res.status(500).json({ success: false, error: "Server error" }); }
+  });
+
   // face data of photos that no longer exist in the gallery (athlete selfie faces "ath:BIB" are never touched)
   async function orphanFaces() {
     const { client, sdk } = rek();
