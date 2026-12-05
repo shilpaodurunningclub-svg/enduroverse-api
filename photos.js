@@ -1591,6 +1591,17 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
   // A gallery photo whose file is NOT under `prefix` (default "hd-full/") is "old". It is removed only when a gallery photo that IS under
   // `prefix` has the same file name AND the same shape (width : height). Old photos without such a twin are kept.
   // dry_run (default) only counts. The real run needs confirm:"DELETE". Files in your own folders (Shared with me/...) are never deleted.
+  // AWS Rekognition answers "rate exceeded" when it is asked too fast: wait and try again (up to 8 times, waiting longer each time).
+  async function rekRetry(fn) {
+    for (let a = 0; ; a++) {
+      try { return await fn(); }
+      catch (e) {
+        const m = String((e && (e.name || e.code)) || "") + " " + String((e && e.message) || "");
+        if (a >= 8 || !/Throttl|Provisioned|Rate exceeded|TooManyRequests|LimitExceeded/i.test(m)) throw e;
+        await new Promise(ok => setTimeout(ok, Math.min(30000, 1000 * Math.pow(2, a))));
+      }
+    }
+  }
   app.post("/api/photos/admin/clean-old", async (req, res) => {
     if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
     try {
@@ -1624,12 +1635,14 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const { client, sdk } = rek();
       const want = new Set(ids); let token; const faceIds = [];
       do {
-        const out = await client.send(new sdk.ListFacesCommand({ CollectionId: cfg.collection, NextToken: token, MaxResults: 4096 }));
+        const out = await rekRetry(() => client.send(new sdk.ListFacesCommand({ CollectionId: cfg.collection, NextToken: token, MaxResults: 1000 })));
         (out.Faces || []).forEach(f => { if (want.has(f.ExternalImageId)) faceIds.push(f.FaceId); });
         token = out.NextToken;
+        await new Promise(ok => setTimeout(ok, 250));
       } while (token);
-      for (let i = 0; i < faceIds.length; i += 4096) {
-        await client.send(new sdk.DeleteFacesCommand({ CollectionId: cfg.collection, FaceIds: faceIds.slice(i, i + 4096) }));
+      for (let i = 0; i < faceIds.length; i += 500) {
+        await rekRetry(() => client.send(new sdk.DeleteFacesCommand({ CollectionId: cfg.collection, FaceIds: faceIds.slice(i, i + 500) })));
+        await new Promise(ok => setTimeout(ok, 250));
       }
       // files this site made (med/ preview/, and hd/ copies) + database rows, in batches
       s3();
