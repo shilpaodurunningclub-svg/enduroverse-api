@@ -1154,7 +1154,7 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
     const [p, t, o, pb] = await Promise.all([
       pool.query(`SELECT count(*) FILTER (WHERE NOT COALESCE(hidden,false))::int AS n, count(*) FILTER (WHERE NOT COALESCE(hidden,false) AND cardinality(bibs) > 0)::int AS with_bibs, count(*) FILTER (WHERE NOT COALESCE(hidden,false) AND cardinality(heat_keys) > 0)::int AS with_heat, count(*) FILTER (WHERE COALESCE(hidden,false))::int AS hidden FROM photos`),
       pool.query(`SELECT count(*)::int AS n FROM photo_paid_bibs`),
-      pool.query(`SELECT count(*) FILTER (WHERE status='paid')::int AS paid, count(*) FILTER (WHERE status<>'paid')::int AS pending, coalesce(sum(amount) FILTER (WHERE status='paid'),0)::int AS paise, count(*) FILTER (WHERE status='paid' AND coalesce(kind,'bundle')='bundle')::int AS bundle_paid, coalesce(sum(amount) FILTER (WHERE status='paid' AND coalesce(kind,'bundle')='bundle'),0)::int AS bundle_paise, count(*) FILTER (WHERE status='paid' AND kind='pack')::int AS pack_paid, coalesce(sum(amount) FILTER (WHERE status='paid' AND kind='pack'),0)::int AS pack_paise, coalesce(sum(credits) FILTER (WHERE status='paid' AND kind='pack'),0)::int AS pack_photos, count(DISTINCT bib) FILTER (WHERE status='paid' AND kind='pack')::int AS pack_buyers FROM photo_orders`),
+      pool.query(`SELECT count(*) FILTER (WHERE status='paid')::int AS paid, count(*) FILTER (WHERE status<>'paid')::int AS pending, coalesce(sum(amount) FILTER (WHERE status='paid'),0)::int AS paise, count(*) FILTER (WHERE status='paid' AND coalesce(kind,'bundle')='bundle')::int AS bundle_paid, coalesce(sum(amount) FILTER (WHERE status='paid' AND coalesce(kind,'bundle')='bundle'),0)::int AS bundle_paise, count(*) FILTER (WHERE status='paid' AND kind='pack' AND amount > 0)::int AS pack_paid, coalesce(sum(amount) FILTER (WHERE status='paid' AND kind='pack'),0)::int AS pack_paise, coalesce(sum(credits) FILTER (WHERE status='paid' AND kind='pack'),0)::int AS pack_photos, count(DISTINCT bib) FILTER (WHERE status='paid' AND kind='pack' AND amount > 0)::int AS pack_buyers FROM photo_orders`),
       pool.query(`SELECT bib, phone, status, created_at, paid_at FROM photo_orders ORDER BY created_at DESC LIMIT 50`)]);
     res.json({ success: true, photos: p.rows[0], included_bibs: t.rows[0].n, orders: o.rows[0], recent_orders: pb.rows });
   });
@@ -1586,6 +1586,30 @@ module.exports = function mountPhotos({ app, pool, adminPassword, rzp }) {
       const taken = await pool.query(`DELETE FROM photo_picks WHERE bib = $1 AND order_id = ANY($2)`, [bib, rows.map(r => r.order_id)]);
       res.json({ success: true, bib, voided: up.rowCount, photos_locked_again: taken.rowCount, in_paid_list: !!(await pool.query(`SELECT 1 FROM photo_paid_bibs WHERE bib = $1`, [bib])).rowCount });
     } catch (e) { console.error("order void error:", e); res.status(500).json({ success: false, error: "Could not cancel the order." }); }
+  });
+
+  // ================= goodwill credit (organiser) =================
+  // POST {password, bib, credits (1-20), note?, confirm:"ADD"} -> gives that BIB extra photo credits (shown as a paid pack of 0 rupees).
+  // Without confirm it only shows what would happen. The BIB must already have a paid pack (no credits for strangers).
+  app.post("/api/photos/admin/add-credit", async (req, res) => {
+    if (!isAdmin(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    try {
+      await ready;
+      const b = req.body || {};
+      const bib = normBib(b.bib);
+      const n = parseInt(b.credits, 10);
+      if (!bib) return res.status(400).json({ success: false, error: "Enter a BIB." });
+      if (!(n >= 1 && n <= 20)) return res.status(400).json({ success: false, error: "Credits must be 1 to 20." });
+      const paid = await pool.query(`SELECT count(*)::int AS c FROM photo_orders WHERE bib = $1 AND status = 'paid' AND kind = 'pack' AND amount > 0`, [bib]);
+      if (!paid.rows[0].c) return res.status(400).json({ success: false, error: "This BIB has no paid photo pack. Credits are only added to buyers." });
+      const before = await creditsOf(bib);
+      if (b.confirm !== "ADD") return res.json({ success: true, dry_run: true, bib, credits_now: before, credits_after: before + n });
+      const oid = "gift_" + crypto.randomBytes(6).toString("hex");
+      await pool.query(`INSERT INTO photo_orders (order_id, bib, amount, status, payment_id, paid_at, kind, credits) VALUES ($1,$2,0,'paid',$3,now(),'pack',$4)`,
+        [oid, bib, ("goodwill: " + String(b.note || "")).slice(0, 120), n]);
+      await pool.query(`INSERT INTO photo_activity (bib, email, action, detail) VALUES ($1,'admin','add-credit',$2)`, [bib, n + " credit(s) " + oid]).catch(() => {});
+      res.json({ success: true, bib, added: n, order_id: oid, credits_before: before, credits_now: await creditsOf(bib) });
+    } catch (e) { console.error("add-credit error:", e); res.status(500).json({ success: false, error: "Could not add the credit." }); }
   });
 
   // ================= remove old small photos that now have a full-size twin (organiser) =================
